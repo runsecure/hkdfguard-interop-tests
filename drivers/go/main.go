@@ -1,15 +1,12 @@
 // Command interop is the Go driver for the HkdfGuard interop matrix: it produces a release (pipeline
-// encryption plus a key file wrapped by one key wrapper, and the secrets pipeline writer's files, JSON
-// and tar archive), consumes any driver's release with its own port of the same wrapper and caches,
-// and reads a remote secret store through its cache over that release's key ring. See the repository
+// encryption plus a key file the native tool wraps, and the secrets pipeline writer's files, JSON and
+// tar archive), consumes any driver's release with its own port's key ring and caches, and reads a remote secret store through its cache over that release's key ring. See the repository
 // README for the contract every driver follows.
 package main
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -17,13 +14,13 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"github.com/runsecure/hkdfguard-go"
 	"github.com/runsecure/hkdfguard-go/cache"
 	"github.com/runsecure/hkdfguard-go/cache/filepersecret"
-	"github.com/runsecure/hkdfguard-go/cryptoprovider/aesgcm256"
+	"github.com/runsecure/hkdfguard-go/cryptoprovider/managed"
 	"github.com/runsecure/hkdfguard-go/dek"
+	"github.com/runsecure/hkdfguard-go/native"
 )
 
 const (
@@ -32,6 +29,12 @@ const (
 	secretsDir   = "secrets"
 	formatPrefix = "enc::v"
 )
+
+// algorithms are those a release's DEK may be used with, by the names the native tool gives them.
+var algorithms = map[string]hkdfguard.AeadAlgorithm{
+	"aesgcm256":  hkdfguard.AES256GCM,
+	"chachapoly": hkdfguard.ChaCha20Poly1305,
+}
 
 type secret struct {
 	Identifier    string   `json:"identifier"`
@@ -74,10 +77,9 @@ func (f fixtures) plaintext(file secretFile) string {
 
 type release struct {
 	Producer   string            `json:"producer"`
-	Wrapper    string            `json:"wrapper"`
+	Algorithm  string            `json:"algorithm"`
 	Service    string            `json:"service"`
 	KeyVersion int               `json:"keyVersion"`
-	DekSha256  string            `json:"dekSha256"`
 	Values     map[string]string `json:"values"`
 }
 
@@ -88,14 +90,14 @@ func main() {
 		usage()
 	}
 	flags := flag.NewFlagSet(os.Args[1], flag.ExitOnError)
-	wrapperName := flags.String("wrapper", native, "the key wrapper: native, awskms, azurekeyvault, googlekms or hashicorpvault")
+	algorithm := flags.String("algorithm", "aesgcm256", "the algorithm the release's DEK is used with: aesgcm256 or chachapoly")
 	store := flags.String("store", "", "the remote secret store to read (cache only)")
 	service := flags.String("service", "", "the provisioned service name")
 	fixturesPath := flags.String("fixtures", "", "the shared fixtures file")
 	dir := flags.String("dir", "", "the release directory to write (produce) or read (consume, cache)")
 	cli := flags.String("cli", "", "the native hkdfguard tool (produce only)")
 	_ = flags.Parse(os.Args[2:])
-	if *service == "" || *fixturesPath == "" || *dir == "" {
+	if _, known := algorithms[*algorithm]; !known || *service == "" || *fixturesPath == "" || *dir == "" {
 		usage()
 	}
 
@@ -108,14 +110,14 @@ func main() {
 		if *cli == "" {
 			usage()
 		}
-		err = produce(*wrapperName, *service, f, *dir, *cli)
+		err = produce(*algorithm, *service, f, *dir, *cli)
 	case "consume":
-		err = consume(*wrapperName, *service, f, *dir)
+		err = consume(*algorithm, *service, f, *dir)
 	case "cache":
 		if *store == "" {
 			usage()
 		}
-		err = readStore(*store, *wrapperName, *service, *dir)
+		err = readStore(*store, *algorithm, *service, *dir)
 	default:
 		usage()
 	}
@@ -125,9 +127,9 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: interop produce [--wrapper W] --service S --fixtures F --dir D --cli PATH")
-	fmt.Fprintln(os.Stderr, "       interop consume [--wrapper W] --service S --fixtures F --dir D")
-	fmt.Fprintln(os.Stderr, "       interop cache --store C [--wrapper W] --service S --fixtures F --dir D")
+	fmt.Fprintln(os.Stderr, "usage: interop produce [--algorithm A] --service S --fixtures F --dir D --cli PATH")
+	fmt.Fprintln(os.Stderr, "       interop consume [--algorithm A] --service S --fixtures F --dir D")
+	fmt.Fprintln(os.Stderr, "       interop cache --store C [--algorithm A] --service S --fixtures F --dir D")
 	os.Exit(2)
 }
 
@@ -146,11 +148,10 @@ func readFixtures(path string) (fixtures, error) {
 }
 
 // produce does what a release pipeline does: encrypts every fixture under a fresh pipeline key,
-// writes the values and the secrets pipeline writer's output, and wraps the key into the key file -
-// by writing it into the native tool's standard input, or through a network key wrapper in this
-// process.
-func produce(wrapperName, service string, f fixtures, dir, cli string) error {
-	pipeline, err := aesgcm256.NewPipelineDataProtector(dek.NewDefaultFormatProvider(), f.KeyVersion)
+// writes the values and the secrets pipeline writer's output, and wraps the key into the key file by
+// writing it into the native tool's standard input.
+func produce(algorithm, service string, f fixtures, dir, cli string) error {
+	pipeline, err := managed.NewPipelineDataProtector(dek.NewDefaultFormatProvider(), f.KeyVersion, algorithms[algorithm])
 	if err != nil {
 		return err
 	}
@@ -163,15 +164,9 @@ func produce(wrapperName, service string, f fixtures, dir, cli string) error {
 		}
 	}
 
-	// Test only: a hash of the DEK, so every consumer can prove it unwrapped this same key. Never
-	// record anything derived from a DEK beside its key file in a real pipeline.
-	raw := make([]byte, aesgcm256.KeySize)
-	defer hkdfguard.Wipe(raw)
-	if err := readDEKThroughWriteDEK(pipeline, raw); err != nil {
+	if err := checkWriteDEK(pipeline); err != nil {
 		return err
 	}
-	digest := sha256.Sum256(raw)
-
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
@@ -181,28 +176,11 @@ func produce(wrapperName, service string, f fixtures, dir, cli string) error {
 	if err := writePipeline(pipeline, f.Pipeline, dir); err != nil {
 		return err
 	}
-	path := filepath.Join(dir, keyFile)
-	if wrapperName == native {
-		if err := wrapNatively(cli, path, service, pipeline); err != nil {
-			return err
-		}
-	} else {
-		w, err := newWrapper(wrapperName, service, wrapContext)
-		if err != nil {
-			return err
-		}
-		defer w.Close()
-		wrapped := make([]byte, hkdfguard.MaxWrappedKeyBytes)
-		n, err := w.Wrap(ctx, raw, wrapped)
-		if err != nil {
-			return fmt.Errorf("wrapping the pipeline key: %w", err)
-		}
-		if err := os.WriteFile(path, wrapped[:n], 0o600); err != nil {
-			return err
-		}
+	if err := wrapNatively(cli, filepath.Join(dir, keyFile), service, pipeline); err != nil {
+		return err
 	}
 
-	data, err := json.MarshalIndent(release{"go", wrapperName, service, f.KeyVersion, hex.EncodeToString(digest[:]), values}, "", "  ")
+	data, err := json.MarshalIndent(release{"go", algorithm, service, f.KeyVersion, values}, "", "  ")
 	if err != nil {
 		return err
 	}
@@ -213,14 +191,14 @@ func produce(wrapperName, service string, f fixtures, dir, cli string) error {
 	return nil
 }
 
-// consume reads a release as an application would: builds a ring over the wrapper's KEK with the
-// key file, then reveals every value through the configuration purpose of its key, and caches it.
-func consume(wrapperName, service string, f fixtures, dir string) error {
-	r, w, ring, err := openRelease(wrapperName, service, dir)
+// consume reads a release as an application would: builds a ring over its key file,
+// which the native library opens under the service's KEK, then reveals every value through the
+// configuration purpose of its key, and caches it.
+func consume(algorithm, service string, f fixtures, dir string) error {
+	r, ring, err := openRelease(algorithm, service, dir)
 	if err != nil {
 		return err
 	}
-	defer w.Close()
 	defer ring.Close()
 
 	c := &checker{}
@@ -252,32 +230,15 @@ func consume(wrapperName, service string, f fixtures, dir string) error {
 		c.fail("tampering %s: %v", first.Identifier, err)
 	}
 
-	path := filepath.Join(dir, keyFile)
-	digest, err := unwrappedDigest(w, path)
-	c.check(err == nil && digest == r.DekSha256, "the key file unwraps to the producer's DEK: %v", err)
-
-	// A network KEK is shared by every application that may use it, so the context is what keeps
-	// one application's key files from another's.
-	if wrapperName != native {
-		other, err := newWrapper(wrapperName, service, otherContext)
-		if err == nil {
-			_, err = unwrappedDigest(other, path)
-			other.Close()
-			c.check(err != nil, "the key file is refused under another context")
-		} else {
-			c.fail("creating a wrapper with another context: %v", err)
-		}
-	}
-
 	checkCache(c, cache.New(ring), f)
 	checkSecretFiles(c, ring, f, filepath.Join(dir, secretsDir))
 	checkPipeline(c, ring, f.Pipeline, dir)
-	return c.result(fmt.Sprintf("the %s %s release", r.Producer, r.Wrapper))
+	return c.result(fmt.Sprintf("the %s %s release", r.Producer, r.Algorithm))
 }
 
 // writeSecretFiles writes the release's secrets folder as a pipeline would for FilePerSecretCache:
 // one file per secret, holding its value encrypted under the pipeline key for the file's own name.
-func writeSecretFiles(pipeline *aesgcm256.PipelineDataProtector, f fixtures, folder string) error {
+func writeSecretFiles(pipeline *managed.PipelineDataProtector, f fixtures, folder string) error {
 	if err := os.MkdirAll(folder, 0o700); err != nil {
 		return err
 	}
@@ -339,35 +300,29 @@ func checkSecretFiles(c *checker, ring *dek.KeyRing, f fixtures, folder string) 
 	}
 }
 
-// openRelease reads dir's release and builds a ring over its key file with this port of the
-// release's wrapper.
-func openRelease(wrapperName, service, dir string) (release, closableWrapper, *dek.KeyRing, error) {
+// openRelease reads dir's release and builds a ring over its key file, which only the native library
+// reads.
+func openRelease(algorithm, service, dir string) (release, *dek.KeyRing, error) {
 	var r release
 	data, err := os.ReadFile(filepath.Join(dir, releaseFile))
 	if err == nil {
 		err = json.Unmarshal(data, &r)
 	}
 	if err != nil {
-		return r, nil, nil, err
+		return r, nil, err
 	}
-	if r.Wrapper != wrapperName {
-		return r, nil, nil, fmt.Errorf("the release was wrapped with %q, not %q", r.Wrapper, wrapperName)
-	}
-	w, err := newWrapper(wrapperName, service, wrapContext)
-	if err != nil {
-		return r, nil, nil, err
+	if r.Algorithm != algorithm {
+		return r, nil, fmt.Errorf("the release was encrypted with %q, not %q", r.Algorithm, algorithm)
 	}
 	ring, err := dek.Build(ctx, dek.Config{
-		KeyWrapper:            w,
-		CryptoProviderFactory: aesgcm256.NewFactory(),
-		KeyRefreshInterval:    time.Minute,
-		KeyFiles:              map[int]string{r.KeyVersion: filepath.Join(dir, keyFile)},
+		CryptoProviderFactory: native.NewFactory(),
+		ServiceName:           service,
+		KeyFiles:              []dek.KeyFile{{Version: r.KeyVersion, Path: filepath.Join(dir, keyFile), Algorithm: algorithms[algorithm]}},
 	})
 	if err != nil {
-		w.Close()
-		return r, nil, nil, fmt.Errorf("building the key ring: %w", err)
+		return r, nil, fmt.Errorf("building the key ring: %w", err)
 	}
-	return r, w, ring, nil
+	return r, ring, nil
 }
 
 // checkCache stores every fixture in a protected cache over the release's ring and reads it back:
@@ -436,7 +391,7 @@ func reveal(ring *dek.KeyRing, name, value string) (string, error) {
 	return string(result[:n]), nil
 }
 
-// tamper flips one bit in the last byte (the GCM tag) of a formatted value.
+// tamper flips one bit in the last byte (the authentication tag) of a formatted value.
 func tamper(value string) (string, error) {
 	if !strings.HasPrefix(value, formatPrefix) {
 		return "", errors.New("not an enc::v<version>::<base64> value")
@@ -452,21 +407,6 @@ func tamper(value string) (string, error) {
 	}
 	body[len(body)-1] ^= 0x01
 	return head + base64.StdEncoding.EncodeToString(body), nil
-}
-
-func unwrappedDigest(wrapper hkdfguard.KeyWrapper, path string) (string, error) {
-	wrapped, err := wrapper.ReadKeyFile(ctx, path)
-	if err != nil {
-		return "", err
-	}
-	raw := make([]byte, hkdfguard.MaxWrappedKeyBytes)
-	defer hkdfguard.Wipe(raw)
-	n, err := wrapper.Unwrap(ctx, wrapped, raw)
-	if err != nil {
-		return "", err
-	}
-	digest := sha256.Sum256(raw[:n])
-	return hex.EncodeToString(digest[:]), nil
 }
 
 type checker struct{ passed, failed int }

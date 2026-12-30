@@ -3,35 +3,30 @@ package io.github.runsecure.hkdfguard.interop;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
-import io.github.runsecure.hkdfguard.abstractions.ArrayUtility;
+import io.github.runsecure.hkdfguard.abstractions.AeadAlgorithm;
 import io.github.runsecure.hkdfguard.abstractions.CryptographicException;
-import io.github.runsecure.hkdfguard.abstractions.KeyWrapper;
 import io.github.runsecure.hkdfguard.abstractions.PipelineDataProtector;
 import io.github.runsecure.hkdfguard.abstractions.ProtectedCache;
 import io.github.runsecure.hkdfguard.abstractions.ProtectedConfigurationPurpose;
 import io.github.runsecure.hkdfguard.abstractions.ProtectedReadOnlyCache;
-import io.github.runsecure.hkdfguard.abstractions.WrappedKeyLimits;
 import io.github.runsecure.hkdfguard.cache.ProtectedCacheImpl;
 import io.github.runsecure.hkdfguard.cache.filepersecret.FilePerSecretCacheImpl;
-import io.github.runsecure.hkdfguard.cryptoprovider.aesgcm256.AesGcmCryptoProviderFactoryImpl;
-import io.github.runsecure.hkdfguard.cryptoprovider.aesgcm256.AesGcmPipelineDataProtectorImpl;
+import io.github.runsecure.hkdfguard.cryptoprovider.managed.PipelineDataProtectorImpl;
 import io.github.runsecure.hkdfguard.dataencryptionkey.KeyRingBuilder;
 import io.github.runsecure.hkdfguard.dataencryptionkey.KeyRingImpl;
 import io.github.runsecure.hkdfguard.dataencryptionkey.formatprovider.DefaultFormatProviderImpl;
 import io.github.runsecure.hkdfguard.interop.Pipeline.PipelineFixtures;
-import io.github.runsecure.hkdfguard.interop.Wrappers.OpenWrapper;
+import io.github.runsecure.hkdfguard.nativelib.NativeCryptoProviderFactory;
 import io.github.runsecure.hkdfguard.securefile.KeyFileTrust;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
-import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.HashMap;
-import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -43,18 +38,21 @@ import java.util.regex.Pattern;
 
 /**
  * The Java driver for the HkdfGuard interop matrix: it produces a release (pipeline encryption plus a
- * key file wrapped by one key wrapper, and the secrets pipeline writer's files, JSON and tar archive),
- * consumes any driver's release with its own port of the same wrapper and caches, and reads a remote
- * secret store through its cache over that release's key ring. See the repository README for the
- * contract every driver follows.
+ * key file the native tool wraps, and the secrets pipeline writer's files, JSON and tar archive),
+ * consumes any driver's release with its own port's key ring and caches, and reads a remote secret
+ * store through its cache over that release's key ring. See the repository README for the contract
+ * every driver follows.
  */
 public final class Main {
     static final String RELEASE_FILE = "release.json";
     static final String KEY_FILE = "dek.wrapped";
     static final String SECRETS_DIR = "secrets";
-    private static final int KEY_SIZE = 32;
+    static final String DEFAULT_ALGORITHM = "aesgcm256";
+    /** The algorithms a release's DEK may be used with, by the names the native tool gives them. */
+    static final Map<String, AeadAlgorithm> ALGORITHMS =
+            Map.of(DEFAULT_ALGORITHM, AeadAlgorithm.AES_256_GCM, "chachapoly", AeadAlgorithm.CHACHA20_POLY1305);
     private static final Pattern FORMAT = Pattern.compile("^(enc::v\\d+::)(.+)$", Pattern.DOTALL);
-    private static final Set<String> OPTIONS = Set.of("--wrapper", "--store", "--service", "--fixtures", "--dir", "--cli");
+    private static final Set<String> OPTIONS = Set.of("--algorithm", "--store", "--service", "--fixtures", "--dir", "--cli");
 
     static final ObjectMapper JSON = new ObjectMapper()
             .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false)
@@ -99,18 +97,18 @@ public final class Main {
         }
     }
 
-    record Release(String producer, String wrapper, String service, int keyVersion, String dekSha256, Map<String, String> values) {}
+    record Release(String producer, String algorithm, String service, int keyVersion, Map<String, String> values) {}
 
     private Main() {}
 
     public static void main(String[] args) {
         var options = parse(args);
         var command = args[0];
-        var wrapper = options.getOrDefault("--wrapper", Wrappers.NATIVE);
+        var algorithm = options.getOrDefault("--algorithm", DEFAULT_ALGORITHM);
         var service = options.get("--service");
         var fixturesPath = options.get("--fixtures");
         var dir = options.get("--dir");
-        if (service == null || fixturesPath == null || dir == null
+        if (!ALGORITHMS.containsKey(algorithm) || service == null || fixturesPath == null || dir == null
                 || (command.equals("produce") && options.get("--cli") == null)
                 || (command.equals("cache") && options.get("--store") == null)
                 || !Set.of("produce", "consume", "cache").contains(command)) {
@@ -119,9 +117,9 @@ public final class Main {
         try {
             var fixtures = JSON.readValue(Path.of(fixturesPath).toFile(), Fixtures.class);
             var ok = switch (command) {
-                case "produce" -> produce(wrapper, service, fixtures, Path.of(dir), options.get("--cli"));
-                case "consume" -> consume(wrapper, service, fixtures, Path.of(dir));
-                default -> Caches.readStore(options.get("--store"), wrapper, service, Path.of(dir));
+                case "produce" -> produce(algorithm, service, fixtures, Path.of(dir), options.get("--cli"));
+                case "consume" -> consume(algorithm, service, fixtures, Path.of(dir));
+                default -> Caches.readStore(options.get("--store"), algorithm, service, Path.of(dir));
             };
             System.exit(ok ? 0 : 1);
         } catch (Exception e) {
@@ -146,56 +144,33 @@ public final class Main {
     }
 
     private static void usage() {
-        System.err.println("usage: java io.github.runsecure.hkdfguard.interop.Main produce [--wrapper W] --service S --fixtures F --dir D --cli PATH");
-        System.err.println("       java io.github.runsecure.hkdfguard.interop.Main consume [--wrapper W] --service S --fixtures F --dir D");
-        System.err.println("       java io.github.runsecure.hkdfguard.interop.Main cache --store C [--wrapper W] --service S --fixtures F --dir D");
+        System.err.println("usage: java io.github.runsecure.hkdfguard.interop.Main produce [--algorithm A] --service S --fixtures F --dir D --cli PATH");
+        System.err.println("       java io.github.runsecure.hkdfguard.interop.Main consume [--algorithm A] --service S --fixtures F --dir D");
+        System.err.println("       java io.github.runsecure.hkdfguard.interop.Main cache --store C [--algorithm A] --service S --fixtures F --dir D");
         System.exit(2);
     }
 
     /**
      * Does what a release pipeline does: encrypts every fixture under a fresh pipeline key, writes the
-     * values, and wraps the key into the key file - by handing it to the native tool on standard input,
-     * or through a network key wrapper in this process.
+     * values, and wraps the key into the key file by handing it to the native tool on standard input.
      */
-    private static boolean produce(String wrapperName, String service, Fixtures fixtures, Path dir, String cli) throws Exception {
-        try (var pipeline = new AesGcmPipelineDataProtectorImpl(new DefaultFormatProviderImpl(), fixtures.keyVersion())) {
+    private static boolean produce(String algorithm, String service, Fixtures fixtures, Path dir, String cli) throws Exception {
+        try (var pipeline = new PipelineDataProtectorImpl(new DefaultFormatProviderImpl(), fixtures.keyVersion(), ALGORITHMS.get(algorithm))) {
             var values = new LinkedHashMap<String, String>();
             for (var s : fixtures.secrets()) {
                 values.put(s.identifier(), pipeline.encrypt(s.plaintext(), s.identifier()));
             }
 
             // The DEK only ever through writeDekAsync, never formatted here.
-            var raw = new byte[KEY_SIZE];
-            try {
-                Pipeline.readDekThroughWriteDek(pipeline, raw);
-                // Test only: a hash of the DEK, so every consumer can prove it unwrapped this same key.
-                // Never record anything derived from a DEK beside its key file in a real pipeline.
-                var digest = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(raw));
+            Pipeline.checkWriteDek(pipeline);
 
-                Files.createDirectories(dir);
-                writeSecretFiles(pipeline, fixtures, dir.resolve(SECRETS_DIR));
-                Pipeline.writePipeline(pipeline, fixtures.pipeline(), dir);
-                var path = dir.resolve(KEY_FILE);
-                if (wrapperName.equals(Wrappers.NATIVE)) {
-                    wrapNatively(cli, path, service, pipeline);
-                } else {
-                    try (var open = Wrappers.open(wrapperName, service, Wrappers.WRAP_CONTEXT)) {
-                        var wrapped = new byte[WrappedKeyLimits.MAX_BYTES];
-                        int written;
-                        try {
-                            written = await(open.wrapper().wrapAsync(raw, wrapped));
-                        } catch (Exception e) {
-                            throw new IllegalStateException("wrapping the pipeline key: " + describe(e), e);
-                        }
-                        writePrivate(path, Arrays.copyOf(wrapped, written));
-                    }
-                }
+            Files.createDirectories(dir);
+            writeSecretFiles(pipeline, fixtures, dir.resolve(SECRETS_DIR));
+            Pipeline.writePipeline(pipeline, fixtures.pipeline(), dir);
+            wrapNatively(cli, dir.resolve(KEY_FILE), service, pipeline);
 
-                var release = new Release("java", wrapperName, service, fixtures.keyVersion(), digest, values);
-                writePrivate(dir.resolve(RELEASE_FILE), JSON.writeValueAsBytes(release));
-            } finally {
-                ArrayUtility.zeroMemory(raw);
-            }
+            var release = new Release("java", algorithm, service, fixtures.keyVersion(), values);
+            writePrivate(dir.resolve(RELEASE_FILE), JSON.writeValueAsBytes(release));
             System.out.printf("OK produced %d secrets and %d pipeline secrets in %s%n", values.size(), fixtures.pipeline().secrets().size(), dir);
             return true;
         }
@@ -239,42 +214,37 @@ public final class Main {
         Files.write(path, data);
     }
 
-    /** A release's ring over its key file, with the wrapper it was built on; closing closes both. */
-    record OpenRelease(Release release, OpenWrapper wrapper, KeyRingImpl ring) implements AutoCloseable {
+    /** A release and the ring over its key file, which closing it closes. */
+    record OpenRelease(Release release, KeyRingImpl ring) implements AutoCloseable {
         @Override
         public void close() {
             ring.close();
-            wrapper.close();
         }
     }
 
-    /** Reads dir's release and builds a ring over its key file with this port of the release's wrapper. */
-    static OpenRelease openRelease(String wrapperName, String service, Path dir) throws Exception {
+    /** Reads dir's release and builds a ring over its key file, which only the native library reads. */
+    static OpenRelease openRelease(String algorithm, String service, Path dir) throws Exception {
         var release = JSON.readValue(dir.resolve(RELEASE_FILE).toFile(), Release.class);
-        if (!wrapperName.equals(release.wrapper())) {
-            throw new IllegalStateException("the release was wrapped with \"" + release.wrapper() + "\", not \"" + wrapperName + "\"");
+        if (!algorithm.equals(release.algorithm())) {
+            throw new IllegalStateException("the release was encrypted with \"" + release.algorithm() + "\", not \"" + algorithm + "\"");
         }
-        var open = Wrappers.open(wrapperName, service, Wrappers.WRAP_CONTEXT);
         try {
             var ring = new KeyRingBuilder()
                     .withServiceName(service)
-                    .withKeyRefreshInterval(60)
-                    .withKeyWrapper(open.wrapper())
-                    .withCryptoProviderFactory(new AesGcmCryptoProviderFactoryImpl())
-                    .withKeyFile(release.keyVersion(), dir.resolve(KEY_FILE));
-            return new OpenRelease(release, open, await(ring.buildAsync()));
+                    .withCryptoProviderFactory(new NativeCryptoProviderFactory())
+                    .withKeyFile(release.keyVersion(), dir.resolve(KEY_FILE), ALGORITHMS.get(algorithm));
+            return new OpenRelease(release, await(ring.buildAsync()));
         } catch (Exception e) {
-            open.close();
             throw new IllegalStateException("building the key ring: " + describe(e), e);
         }
     }
 
     /**
-     * Reads a release as an application would: builds a ring over the wrapper's KEK with the key file,
-     * then reveals every value through the configuration purpose of its key, and caches it.
+     * Reads a release as an application would: builds a ring over its key file, which the native
+     * library opens under the service's KEK, then reveals every value through the configuration purpose of its key, and caches it.
      */
-    private static boolean consume(String wrapperName, String service, Fixtures fixtures, Path dir) throws Exception {
-        try (var open = openRelease(wrapperName, service, dir)) {
+    private static boolean consume(String algorithm, String service, Fixtures fixtures, Path dir) throws Exception {
+        try (var open = openRelease(algorithm, service, dir)) {
             var release = open.release();
             var ring = open.ring();
             var checks = new Checker();
@@ -308,32 +278,10 @@ public final class Main {
                 checks.fail("tampering " + first.identifier() + ": " + tampered.error());
             }
 
-            var path = dir.resolve(KEY_FILE);
-            var digest = attempt(() -> unwrappedDigest(open.wrapper().wrapper(), path));
-            checks.check(digest.error() == null && digest.got().equals(release.dekSha256()),
-                    "the key file unwraps to the producer's DEK: " + (digest.error() != null ? digest.error() : "digest differs"));
-
-            // A network KEK is shared by every application that may use it, so the context is what keeps
-            // one application's key files from another's.
-            if (!wrapperName.equals(Wrappers.NATIVE)) {
-                OpenWrapper other = null;
-                try {
-                    other = Wrappers.open(wrapperName, service, Wrappers.OTHER_CONTEXT);
-                } catch (Exception e) {
-                    checks.fail("creating a wrapper with another context: " + describe(e));
-                }
-                if (other != null) {
-                    try (var refusing = other) {
-                        checks.check(attempt(() -> unwrappedDigest(refusing.wrapper(), path)).error() != null,
-                                "the key file is refused under another context");
-                    }
-                }
-            }
-
             checkCache(checks, new ProtectedCacheImpl(ring), fixtures);
             checkSecretFiles(checks, ring, fixtures, dir.resolve(SECRETS_DIR));
             Pipeline.checkPipeline(checks, ring, fixtures.pipeline(), dir);
-            return checks.finish("the " + release.producer() + " " + release.wrapper() + " release");
+            return checks.finish("the " + release.producer() + " " + release.algorithm() + " release");
         }
     }
 
@@ -384,7 +332,7 @@ public final class Main {
      * Writes the release's secrets folder as a pipeline would for FilePerSecretCache: one file per
      * secret, holding its value encrypted under the pipeline key for the file's own name.
      */
-    private static void writeSecretFiles(AesGcmPipelineDataProtectorImpl pipeline, Fixtures fixtures, Path folder) throws Exception {
+    private static void writeSecretFiles(PipelineDataProtector pipeline, Fixtures fixtures, Path folder) throws Exception {
         Files.createDirectories(folder);
         var written = new HashMap<String, byte[]>();
         for (var file : fixtures.files()) {
@@ -415,7 +363,7 @@ public final class Main {
     private static void checkSecretFiles(Checker checks, KeyRingImpl ring, Fixtures fixtures, Path folder) {
         KeyFileTrust trust;
         try {
-            trust = Wrappers.keyFileTrust();
+            trust = Settings.keyFileTrust();
         } catch (Exception e) {
             checks.fail("files: trusting this account: " + describe(e));
             return;
@@ -469,7 +417,7 @@ public final class Main {
         }
     }
 
-    /** Flips one bit in the last byte (the GCM tag) of a formatted value. */
+    /** Flips one bit in the last byte (the authentication tag) of a formatted value. */
     static String tamper(String value) {
         var match = FORMAT.matcher(value);
         if (!match.matches()) {
@@ -478,19 +426,6 @@ public final class Main {
         var body = Base64.getDecoder().decode(match.group(2));
         body[body.length - 1] ^= 0x01;
         return match.group(1) + Base64.getEncoder().encodeToString(body);
-    }
-
-    private static String unwrappedDigest(KeyWrapper wrapper, Path path) throws Exception {
-        var wrapped = await(wrapper.readKeyFileAsync(path));
-        var raw = new byte[WrappedKeyLimits.MAX_BYTES];
-        try {
-            int written = await(wrapper.unwrapAsync(wrapped, raw));
-            var sha256 = MessageDigest.getInstance("SHA-256");
-            sha256.update(raw, 0, written);
-            return HexFormat.of().formatHex(sha256.digest());
-        } finally {
-            ArrayUtility.zeroMemory(raw);
-        }
     }
 
     /** The future's value, or its own failure rather than an ExecutionException wrapping it. */

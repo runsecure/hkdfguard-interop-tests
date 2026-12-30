@@ -10,7 +10,6 @@ import (
 	"sort"
 	"strings"
 
-	secretmanager "cloud.google.com/go/secretmanager/apiv1"
 	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/secretsmanager"
@@ -30,12 +29,11 @@ var integer = regexp.MustCompile(`^-?[0-9]{1,15}$`)
 // readStore reads the secret the HKDFGUARD_TEST_* settings name for store through this port's cache
 // over the release's key ring, and compares what it reads with the JSON object the settings say the
 // secret holds. No value read is ever printed: a failure says only which check failed.
-func readStore(store, wrapperName, service, dir string) error {
-	r, w, ring, err := openRelease(wrapperName, service, dir)
+func readStore(store, algorithm, service, dir string) error {
+	r, ring, err := openRelease(algorithm, service, dir)
 	if err != nil {
 		return err
 	}
-	defer w.Close()
 	defer ring.Close()
 
 	c := &checker{}
@@ -92,12 +90,8 @@ func readStore(store, wrapperName, service, dir string) error {
 		if len(parts) != 4 || parts[0] != "projects" || parts[2] != "secrets" {
 			return fmt.Errorf("HKDFGUARD_TEST_GOOGLE_SECRET_NAME isn't projects/{project}/secrets/{secret}")
 		}
-		client, err := secretmanager.NewClient(ctx)
-		if err != nil {
-			return err
-		}
-		defer client.Close()
-		secrets, err := googlesecretmanager.New(client, parts[1], ring, googlesecretmanager.Options{})
+		// Application default credentials, through a client of the cache's own.
+		secrets, err := googlesecretmanager.New(ctx, parts[1], ring, googlesecretmanager.Options{})
 		if err != nil {
 			return err
 		}
@@ -121,7 +115,7 @@ func readStore(store, wrapperName, service, dir string) error {
 	default:
 		return fmt.Errorf("unknown store %q", store)
 	}
-	return c.result(fmt.Sprintf("%s through the %s %s release's ring", store, r.Producer, r.Wrapper))
+	return c.result(fmt.Sprintf("%s through the %s %s release's ring", store, r.Producer, r.Algorithm))
 }
 
 // checkJSONSecret checks a secret holding a JSON object: read whole, it holds the expected members,

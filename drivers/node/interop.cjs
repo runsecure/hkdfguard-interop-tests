@@ -1,23 +1,20 @@
 'use strict';
 // The Node.js driver for the HkdfGuard interop matrix: it produces a release (pipeline encryption plus
-// a key file wrapped by one key wrapper, and the secrets pipeline writer's files, JSON and tar
-// archive), consumes any driver's release with its own port of the same wrapper and caches, and reads
+// a key file the native tool wraps, and the secrets pipeline writer's files, JSON and tar
+// archive), consumes any driver's release with its own port's key ring and caches, and reads
 // a remote secret store through its cache over that release's key ring. See the repository README for
 // the contract every driver follows; the .NET driver is the reference this one is ported from.
 
 const { execFileSync, spawn } = require('node:child_process');
-const { createHash } = require('node:crypto');
 const { createReadStream, createWriteStream, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } = require('node:fs');
 const { join } = require('node:path');
 const { Writable } = require('node:stream');
 const { pipeline: pipeStreams } = require('node:stream/promises');
 const { parseArgs } = require('node:util');
-const { KMSClient } = require('@aws-sdk/client-kms');
 const { SecretsManagerClient } = require('@aws-sdk/client-secrets-manager');
 const { DefaultAzureCredential } = require('@azure/identity');
-const { KeyManagementServiceClient } = require('@google-cloud/kms');
 const {
-  AlreadyExistsError, AuthenticationFailedError, configurationPurpose, InvalidArgumentError, MAX_WRAPPED_KEY_BYTES, wipe,
+  AeadAlgorithm, AlreadyExistsError, AuthenticationFailedError, configurationPurpose, InvalidArgumentError, wipe,
 } = require('@runsecure/hkdfguard-abstractions');
 const { EmptyValueError, FilePerSecretCache, ProtectedCache } = require('@runsecure/hkdfguard-cache');
 const { AwsSecretsManagerSecretCache } = require('@runsecure/hkdfguard-cache-awssecretsmanager');
@@ -25,13 +22,9 @@ const { AzureKeyVaultSecretCache } = require('@runsecure/hkdfguard-cache-azureke
 const { GoogleSecretManagerSecretCache } = require('@runsecure/hkdfguard-cache-googlesecretmanager');
 const { HashiCorpVaultSecretCache, StaticVaultToken } = require('@runsecure/hkdfguard-cache-hashicorpvault');
 const { JsonSecretsFileReadOnlyCache } = require('@runsecure/hkdfguard-cache-jsonsecretsfile');
-const { AesGcmCryptoProviderFactory, AesGcmPipelineDataProtector, KEY_SIZE } = require('@runsecure/hkdfguard-cryptoprovider-aesgcm256');
+const { PipelineDataProtector } = require('@runsecure/hkdfguard-cryptoprovider-managed');
 const { buildKeyRing, DefaultFormatProvider } = require('@runsecure/hkdfguard-dek');
-const { AwsKmsKeyWrapper } = require('@runsecure/hkdfguard-keywrapping-awskms');
-const { AzureKeyVaultKeyWrapper } = require('@runsecure/hkdfguard-keywrapping-azurekeyvault');
-const { GoogleKmsKeyWrapper } = require('@runsecure/hkdfguard-keywrapping-googlekms');
-const { HashiCorpVaultTransitKeyWrapper, StaticVaultTokenSource } = require('@runsecure/hkdfguard-keywrapping-hashicorpvault');
-const { NativeKeyWrapperV1 } = require('@runsecure/hkdfguard-keywrapping-native-v1');
+const { NativeCryptoProviderFactory } = require('@runsecure/hkdfguard-native');
 const { SecretPipelineWriter, SecretsNotFoundError } = require('@runsecure/hkdfguard-pipeline');
 const { KeyFileTrust } = require('@runsecure/hkdfguard-securefile');
 
@@ -39,7 +32,8 @@ const RELEASE_FILE = 'release.json';
 const KEY_FILE = 'dek.wrapped';
 const SECRETS_DIR = 'secrets';
 const FORMAT = /^(enc::v\d+::)(.+)$/s;
-const NATIVE = 'native';
+// The algorithms a release's DEK may be used with, by the names the native tool gives them.
+const ALGORITHMS = { aesgcm256: AeadAlgorithm.Aes256Gcm, chachapoly: AeadAlgorithm.ChaCha20Poly1305 };
 
 const PIPELINE_DIR = 'pipeline';
 const JSON_SECRETS_FILE = 'secrets.json';
@@ -53,13 +47,6 @@ const CONSUMER_DIR = 'consumed-by-node';
 // The base64 of a 32-byte key: 44 ASCII characters, no line ending.
 const KEY_BASE64_LENGTH = 44;
 
-// The context every port's integration tests bind their key files to, so the matrix runs under the
-// IAM, key and token policies already written for those tests.
-const WRAP_CONTEXT = 'hkdfguard.integrationtest';
-// The one those tests check a key file is refused under.
-const OTHER_CONTEXT = 'hkdfguard.integrationtest.other';
-
-const DEFAULT_VAULT_ADDRESS = 'http://127.0.0.1:8200';
 const DEFAULT_VAULT_CACHE_ADDRESS = 'https://127.0.0.1:8200';
 
 // A key no test secret holds.
@@ -67,57 +54,34 @@ const MISSING_KEY = 'hkdfguard-interop-missing';
 const INTEGER = /^-?[0-9]{1,15}$/;
 
 function usage() {
-  console.error('usage: interop.cjs produce [--wrapper W] --service S --fixtures F --dir D --cli PATH');
-  console.error('       interop.cjs consume [--wrapper W] --service S --fixtures F --dir D');
-  console.error('       interop.cjs cache --store C [--wrapper W] --service S --fixtures F --dir D');
+  console.error('usage: interop.cjs produce [--algorithm A] --service S --fixtures F --dir D --cli PATH');
+  console.error('       interop.cjs consume [--algorithm A] --service S --fixtures F --dir D');
+  console.error('       interop.cjs cache --store C [--algorithm A] --service S --fixtures F --dir D');
   process.exit(2);
 }
 
 /**
  * Does what a release pipeline does: encrypts every fixture under a fresh pipeline key, writes the
- * values and the secrets pipeline writer's output, and wraps the key into the key file - by having
- * writeDek write it into the native tool's standard input, or through a network key wrapper in this
- * process.
+ * values and the secrets pipeline writer's output, and wraps the key into the key file by having
+ * writeDek write it into the native tool's standard input.
  */
-async function produce(wrapperName, service, fixtures, dir, cli) {
-  const pipeline = new AesGcmPipelineDataProtector(new DefaultFormatProvider(), fixtures.keyVersion);
-  const raw = new Uint8Array(KEY_SIZE);
+async function produce(algorithm, service, fixtures, dir, cli) {
+  const pipeline = new PipelineDataProtector(new DefaultFormatProvider(), fixtures.keyVersion, ALGORITHMS[algorithm]);
   try {
     const encoder = new TextEncoder();
     const values = Object.fromEntries(fixtures.secrets.map((s) => [s.identifier, pipeline.encrypt(encoder.encode(s.plaintext), s.identifier)]));
 
-    await readDekThroughWriteDek(pipeline, raw);
-    // Test only: a hash of the DEK, so every consumer can prove it unwrapped this same key. Never
-    // record anything derived from a DEK beside its key file in a real pipeline.
-    const dekSha256 = createHash('sha256').update(raw).digest('hex');
+    await checkWriteDek(pipeline);
 
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     writeSecretFiles(pipeline, fixtures, join(dir, SECRETS_DIR));
     await writePipeline(pipeline, fixtures.pipeline, dir);
-    const path = join(dir, KEY_FILE);
-    if (wrapperName === NATIVE) {
-      await wrapNatively(cli, path, service, pipeline);
-    } else {
-      const w = newWrapper(wrapperName, service, WRAP_CONTEXT);
-      try {
-        const wrapped = new Uint8Array(MAX_WRAPPED_KEY_BYTES);
-        let length;
-        try {
-          length = await w.wrapper.wrap(raw, wrapped);
-        } catch (error) {
-          throw new Error(`wrapping the pipeline key: ${message(error)}`);
-        }
-        writeFileSync(path, wrapped.subarray(0, length), { mode: 0o600 });
-      } finally {
-        await w.close();
-      }
-    }
+    await wrapNatively(cli, join(dir, KEY_FILE), service, pipeline);
 
-    const release = { producer: 'node', wrapper: wrapperName, service, keyVersion: fixtures.keyVersion, dekSha256, values };
+    const release = { producer: 'node', algorithm, service, keyVersion: fixtures.keyVersion, values };
     writeFileSync(join(dir, RELEASE_FILE), JSON.stringify(release, null, 2), { mode: 0o600 });
     console.log(`OK produced ${Object.keys(values).length} secrets and ${fixtures.pipeline.secrets.length} pipeline secrets in ${dir}`);
   } finally {
-    wipe(raw);
     pipeline.close();
   }
 }
@@ -141,12 +105,12 @@ async function wrapNatively(cli, path, service, pipeline) {
 
 /**
  * Writes the pipeline key through writeDek, as the wrap tool's --dek-stdin reads it, into a buffer
- * of this driver's own, and decodes it into dek: so every wrapper's key file comes from those bytes,
- * and every consumer's DEK check proves them. Checks they are exactly the key's 44 base64 characters
- * as ASCII, the same as keyBase64's, without a line ending. writeDek zeroes its buffer once the write
- * calls back, so this stream copies each chunk before calling back, as a file or a pipe would.
+ * of this driver's own, and checks it is 44 ASCII characters, the base64 of a 32-byte key with its one
+ * '=', without a line ending. The protector has no other way to read the key to compare it with;
+ * wrapping it and reading the values back proves it is the right one. writeDek zeroes its buffer once
+ * the write calls back, so this stream copies each chunk before calling back, as a file or a pipe would.
  */
-async function readDekThroughWriteDek(pipeline, dek) {
+async function checkWriteDek(pipeline) {
   const ascii = new Uint8Array(KEY_BASE64_LENGTH + 2);
   let written = 0;
   let overflow = false;
@@ -158,23 +122,22 @@ async function readDekThroughWriteDek(pipeline, dek) {
       callback();
     },
   });
-  const key = pipeline.keyBase64();
   try {
     await pipeline.writeDek(destination);
     destination.end();
-    let same = !overflow && written === key.length;
-    for (let i = 0; same && i < written; i++) same = ascii[i] === key[i];
-    if (written !== KEY_BASE64_LENGTH || !same) {
-      throw new Error(`writeDek wrote ${written} bytes, not the key's ${KEY_BASE64_LENGTH} base64 characters`);
+    let valid = !overflow && written === KEY_BASE64_LENGTH && ascii[KEY_BASE64_LENGTH - 1] === 0x3d;
+    for (let i = 0; valid && i < KEY_BASE64_LENGTH - 1; i++) valid = isBase64Character(ascii[i]);
+    if (!valid) {
+      throw new Error(`writeDek wrote ${written} bytes, which aren't a key's ${KEY_BASE64_LENGTH} base64 characters`);
     }
-    // Node has no buffer-to-buffer base64 decode, so the key also passes through an immutable string
-    // that can't be zeroed; acceptable for a throwaway test key only.
-    const n = Buffer.from(Buffer.from(ascii.buffer, 0, written).toString('latin1'), 'base64').copy(dek);
-    if (n !== KEY_SIZE) throw new Error("The pipeline key isn't 32 bytes.");
   } finally {
     wipe(ascii);
-    wipe(key);
   }
+}
+
+/** Whether an ASCII code is one of standard base64's 64 characters. */
+function isBase64Character(code) {
+  return (code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a) || (code >= 0x30 && code <= 0x39) || code === 0x2b || code === 0x2f;
 }
 
 /**
@@ -185,8 +148,8 @@ async function readDekThroughWriteDek(pipeline, dek) {
 class InMemorySecretPipelineWriter extends SecretPipelineWriter {
   #store;
 
-  constructor(protector, secretNames, store) {
-    super(protector, secretNames, (name) => /^[A-Za-z0-9/_.-]+$/.test(name));
+  constructor(protector, secretNames, store, options) {
+    super(protector, secretNames, (name) => /^[A-Za-z0-9/_.-]+$/.test(name), undefined, options);
     this.#store = new Map(Object.entries(store));
   }
 
@@ -250,7 +213,7 @@ async function writePipeline(pipeline, fixtures, dir) {
     await writer.close();
   }
 
-  const missing = new InMemorySecretPipelineWriter(pipeline, fixtures.missing, fixtures.store);
+  const missing = new InMemorySecretPipelineWriter(pipeline, fixtures.missing, fixtures.store, { allowPartial: true });
   try {
     let pulled = false;
     try {
@@ -339,11 +302,11 @@ function compareFolders(expected, actual, names) {
 }
 
 /**
- * Reads a release as an application would: builds a ring over the wrapper's KEK with the key file,
- * then reveals every value through the configuration purpose of its key, and caches it.
+ * Reads a release as an application would: builds a ring over its key file, which the native
+ * library opens under the service's KEK, then reveals every value through the configuration purpose of its key, and caches it.
  */
-async function consume(wrapperName, service, fixtures, dir) {
-  const { release, wrapper, ring } = await openRelease(wrapperName, service, dir);
+async function consume(algorithm, service, fixtures, dir) {
+  const { release, ring } = await openRelease(algorithm, service, dir);
   const checks = checker();
   try {
     for (const s of fixtures.secrets) {
@@ -367,33 +330,13 @@ async function consume(wrapperName, service, fixtures, dir) {
     checks.check((await attempt(() => reveal(ring, first.identifier, tamper(release.values[first.identifier])))).error !== undefined,
       `${first.identifier} with a flipped tag bit fails authentication`);
 
-    const path = join(dir, KEY_FILE);
-    const { got: digest, error: unwrapError } = await attempt(() => unwrappedDigest(wrapper.wrapper, path));
-    checks.check(digest === release.dekSha256, `the key file unwraps to the producer's DEK: ${unwrapError ?? 'digest differs'}`);
-
-    // A network KEK is shared by every application that may use it, so the context is what keeps
-    // one application's key files from another's.
-    if (wrapperName !== NATIVE) {
-      const { got: other, error } = await attempt(() => newWrapper(wrapperName, service, OTHER_CONTEXT));
-      if (error === undefined) {
-        try {
-          checks.check((await attempt(() => unwrappedDigest(other.wrapper, path))).error !== undefined, 'the key file is refused under another context');
-        } finally {
-          await other.close();
-        }
-      } else {
-        checks.fail(`creating a wrapper with another context: ${error}`);
-      }
-    }
-
     await checkCache(checks, new ProtectedCache(ring), fixtures);
     await checkSecretFiles(checks, ring, fixtures, join(dir, SECRETS_DIR));
     await checkPipeline(checks, ring, fixtures.pipeline, dir);
   } finally {
     await ring.close();
-    await wrapper.close();
   }
-  checks.finish(`the ${release.producer} ${release.wrapper} release`);
+  checks.finish(`the ${release.producer} ${release.algorithm} release`);
 }
 
 /** The value a secrets-folder file is written with: its own plaintext, or the named secret's. */
@@ -609,25 +552,22 @@ function writeMembers(path, members) {
 }
 
 /**
- * Reads dir's release and builds a ring over its key file with this port of the release's wrapper.
- * The wrapper is returned with the ring, both the caller's to close.
+ * Reads dir's release and builds a ring over its key file, which only the native library reads. The
+ * ring is the caller's to close.
  */
-async function openRelease(wrapperName, service, dir) {
+async function openRelease(algorithm, service, dir) {
   const release = JSON.parse(readFileSync(join(dir, RELEASE_FILE), 'utf8'));
-  if (release.wrapper !== wrapperName) {
-    throw new Error(`the release was wrapped with ${JSON.stringify(release.wrapper)}, not ${JSON.stringify(wrapperName)}`);
+  if (release.algorithm !== algorithm) {
+    throw new Error(`the release was encrypted with ${JSON.stringify(release.algorithm)}, not ${JSON.stringify(algorithm)}`);
   }
-  const wrapper = newWrapper(wrapperName, service, WRAP_CONTEXT);
   try {
     const ring = await buildKeyRing({
-      keyWrapper: wrapper.wrapper,
-      cryptoProviderFactory: new AesGcmCryptoProviderFactory(),
-      keyRefreshInterval: 60,
-      keyFiles: { [release.keyVersion]: join(dir, KEY_FILE) },
+      cryptoProviderFactory: new NativeCryptoProviderFactory(),
+      serviceName: service,
+      keyFiles: { [release.keyVersion]: { path: join(dir, KEY_FILE), algorithm: ALGORITHMS[algorithm] } },
     });
-    return { release, wrapper, ring };
+    return { release, ring };
   } catch (error) {
-    await wrapper.close();
     throw new Error(`building the key ring: ${message(error)}`);
   }
 }
@@ -682,8 +622,8 @@ async function readCache(cache, name) {
  * release's key ring, and compares what it reads with the JSON object the settings say the secret
  * holds. No value read is ever printed: a failure says only which check failed.
  */
-async function readStore(store, wrapperName, service, dir) {
-  const { release, wrapper, ring } = await openRelease(wrapperName, service, dir);
+async function readStore(store, algorithm, service, dir) {
+  const { release, ring } = await openRelease(algorithm, service, dir);
   const checks = checker();
   try {
     if (store === 'awssecretsmanager') {
@@ -742,9 +682,8 @@ async function readStore(store, wrapperName, service, dir) {
     }
   } finally {
     await ring.close();
-    await wrapper.close();
   }
-  checks.finish(`${store} through the ${release.producer} ${release.wrapper} release's ring`);
+  checks.finish(`${store} through the ${release.producer} ${release.algorithm} release's ring`);
 }
 
 /** Checks a secret holding a JSON object: read whole, it holds the expected members, and each member reads as "name#key". */
@@ -857,69 +796,6 @@ function swapAsciiCase(text) {
   return text.replace(/[A-Za-z]/g, (c) => (c <= 'Z' ? c.toLowerCase() : c.toUpperCase()));
 }
 
-/**
- * This port's wrapper named name, over the KEK the HKDFGUARD_TEST_* settings name and bound to
- * context; the native one is over the service's KEK on this host. A network wrapper reads key files
- * only from where this account is trusted to have written them, since the matrix writes and reads
- * them as one account (see keyFileTrust). Returns the wrapper and a close() that releases whatever
- * client it was built over.
- */
-function newWrapper(name, service, context) {
-  if (name === NATIVE) return { wrapper: NativeKeyWrapperV1.create(service), close: async () => {} };
-  const keyFileTrust = currentAccountTrust();
-  if (name === 'awskms') {
-    const key = setting('HKDFGUARD_TEST_AWS_KMS_KEY_ID');
-    const client = new KMSClient({});
-    try {
-      const wrapper = new AwsKmsKeyWrapper(client, key, { encryptionContext: { purpose: context }, keyFileTrust });
-      return { wrapper, close: async () => client.destroy() };
-    } catch (error) {
-      client.destroy();
-      throw error;
-    }
-  }
-  if (name === 'azurekeyvault') {
-    const wrapKey = setting('HKDFGUARD_TEST_AZURE_WRAP_KEY_ID');
-    const signKey = setting('HKDFGUARD_TEST_AZURE_SIGN_KEY_ID');
-    const wrapper = new AzureKeyVaultKeyWrapper(wrapKey, signKey, new DefaultAzureCredential(), { context, keyFileTrust });
-    return { wrapper, close: async () => {} };
-  }
-  if (name === 'googlekms') {
-    const key = setting('HKDFGUARD_TEST_GOOGLE_KMS_KEY_NAME');
-    const client = new KeyManagementServiceClient();
-    try {
-      const wrapper = new GoogleKmsKeyWrapper(client, key, { context, keyFileTrust });
-      return { wrapper, close: () => client.close() };
-    } catch (error) {
-      void client.close();
-      throw error;
-    }
-  }
-  if (name === 'hashicorpvault') {
-    const key = setting('HKDFGUARD_TEST_VAULT_TRANSIT_KEY');
-    const token = new StaticVaultTokenSource(setting('HKDFGUARD_TEST_VAULT_TOKEN'));
-    try {
-      const wrapper = new HashiCorpVaultTransitKeyWrapper(process.env.HKDFGUARD_TEST_VAULT_ADDR || DEFAULT_VAULT_ADDRESS, key, token, {
-        context,
-        mountPath: process.env.HKDFGUARD_TEST_VAULT_TRANSIT_MOUNT || undefined,
-        keyFileTrust,
-        ...vaultTls(),
-      });
-      return {
-        wrapper,
-        close: async () => {
-          wrapper.close();
-          token.close();
-        },
-      };
-    } catch (error) {
-      token.close();
-      throw error;
-    }
-  }
-  throw new Error(`unknown wrapper ${JSON.stringify(name)}`);
-}
-
 /** The TLS option trusting the CA HKDFGUARD_TEST_VAULT_CACERT names, and only it, if set; Node's trust store otherwise. */
 function vaultTls() {
   const ca = process.env.HKDFGUARD_TEST_VAULT_CACERT;
@@ -927,8 +803,8 @@ function vaultTls() {
 }
 
 /**
- * Trusts this account to have written the key files it reads, as well as Administrators (or root):
- * the matrix writes and reads every key file as one account. Never trust an application's own
+ * Trusts this account to have written the secrets files it reads, as well as Administrators (or root):
+ * the matrix writes and reads every file as one account. Never trust an application's own
  * account outside a test or developer host.
  */
 function currentAccountTrust() {
@@ -957,24 +833,13 @@ function reveal(ring, name, value) {
   }
 }
 
-/** Flips one bit in the last byte (the GCM tag) of a formatted value. */
+/** Flips one bit in the last byte (the authentication tag) of a formatted value. */
 function tamper(value) {
   const match = FORMAT.exec(value);
   if (match === null) throw new Error('not an enc::v<version>::<base64> value');
   const body = Buffer.from(match[2], 'base64');
   body[body.length - 1] ^= 0x01;
   return match[1] + body.toString('base64');
-}
-
-async function unwrappedDigest(wrapper, path) {
-  const wrapped = await wrapper.readKeyFile(path);
-  const raw = new Uint8Array(Math.max(KEY_SIZE, MAX_WRAPPED_KEY_BYTES));
-  try {
-    const n = await wrapper.unwrap(wrapped, raw);
-    return createHash('sha256').update(raw.subarray(0, n)).digest('hex');
-  } finally {
-    wipe(raw);
-  }
 }
 
 /**
@@ -1035,7 +900,7 @@ async function main() {
     ({ values: options } = parseArgs({
       args: rest,
       options: {
-        wrapper: { type: 'string', default: NATIVE },
+        algorithm: { type: 'string', default: 'aesgcm256' },
         store: { type: 'string' },
         service: { type: 'string' },
         fixtures: { type: 'string' },
@@ -1046,11 +911,11 @@ async function main() {
   } catch {
     usage();
   }
-  if (!options.service || !options.fixtures || !options.dir) usage();
+  if (!Object.hasOwn(ALGORITHMS, options.algorithm) || !options.service || !options.fixtures || !options.dir) usage();
   const fixtures = JSON.parse(readFileSync(options.fixtures, 'utf8'));
-  if (command === 'produce' && options.cli) await produce(options.wrapper, options.service, fixtures, options.dir, options.cli);
-  else if (command === 'consume') await consume(options.wrapper, options.service, fixtures, options.dir);
-  else if (command === 'cache' && options.store) await readStore(options.store, options.wrapper, options.service, options.dir);
+  if (command === 'produce' && options.cli) await produce(options.algorithm, options.service, fixtures, options.dir, options.cli);
+  else if (command === 'consume') await consume(options.algorithm, options.service, fixtures, options.dir);
+  else if (command === 'cache' && options.store) await readStore(options.store, options.algorithm, options.service, options.dir);
   else usage();
 }
 

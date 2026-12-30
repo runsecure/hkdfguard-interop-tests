@@ -13,23 +13,24 @@
       },
       "AWSSDK.Core": {
         "type": "Transitive",
-        "resolved": "4.0.102.17",
-        "contentHash": "GgPhSG8GB0ZkQptRifKaHxEDq7quS4frFW4G9y5fMWv1IwNhWIgLeKeekz6s0+KS9Hpm/niwU60Dwuya9PeeTg=="
-      },
-      "AWSSDK.KeyManagementService": {
-        "type": "Transitive",
-        "resolved": "4.0.101.2",
-        "contentHash": "jxF1Ic8EH5Pwv4XqsbD2HlvmcGnbnURCqTotAoAR9Vnr0BHJtXcmYc/rmr/mTc6m+jFzEOhQ8pF3C+qwsnEvuA==",
+        "resolved": "4.1.0",
+        "contentHash": "7a4eOI65Mn4dzc9kmRiI+y3EiS80NCMnu/j3ZR9H2dyO3d597eVPVV+ClzSFXnQkA0r8n2iig+Vg/Q/mozh5MQ==",
         "dependencies": {
-          "AWSSDK.Core": "[4.0.102.17, 5.0.0)"
+          "AWSSDK.Extensions.Numerics": "[4.1.0, 5.0.0)",
+          "System.IO.Hashing": "11.0.0"
         }
+      },
+      "AWSSDK.Extensions.Numerics": {
+        "type": "Transitive",
+        "resolved": "4.1.0",
+        "contentHash": "hhoiXT1aUyVgIiQbQoqG3L1EEneqXDh2GKyH5izUlO6Rzi9GAAi8S6mlLiVwow23+EGg77zHjdmUi+ia3RSUTg=="
       },
       "AWSSDK.SecretsManager": {
         "type": "Transitive",
-        "resolved": "4.0.100.23",
-        "contentHash": "dozaZ0ggXfakHFDoAtnxB/iuGtK78y6tXdN+FJcMY5f9Zj0zTXeJMW8D8OvKtnlIEH/ayhbcljErD1Z7Cw8vNQ==",
+        "resolved": "4.1.0",
+        "contentHash": "dJ7RM3toLfp7iEITXhZUrgeombOPgLKxZfjTu3+Ic3o3Fl74iDNNkfW1erWoqyyyC/OvzY7yYNdwv01IOdH4HQ==",
         "dependencies": {
-          "AWSSDK.Core": "[4.0.102.17, 5.0.0)"
+          "AWSSDK.Core": "[4.1.0, 5.0.0)"
         }
       },
       "Azure.Core": {
@@ -44,14 +45,6 @@
           "Microsoft.Identity.Client.Extensions.Msal": "4.90.0",
           "System.ClientModel": "1.16.0",
           "System.Memory.Data": "10.0.10"
-        }
-      },
-      "Azure.Security.KeyVault.Keys": {
-        "type": "Transitive",
-        "resolved": "4.10.2",
-        "contentHash": "Md0YYVe0cGgLbgVW5tdOn3f78Pdp93rJ6DJZGKQbdBbjEysKdTLn8X5uTml/TTxJ1j1e6pY2kRV6iT7Ry+Z8Jg==",
-        "dependencies": {
-          "Azure.Core": "1.54.0"
         }
       },
       "Azure.Security.KeyVault.Secrets": {
@@ -127,17 +120,6 @@
           "Google.Api.Gax.Grpc": "[4.12.1, 5.0.0)"
         }
       },
-      "Google.Cloud.Kms.V1": {
-        "type": "Transitive",
-        "resolved": "3.27.0",
-        "contentHash": "SYQC42A61Rs8deYXp2w/kOWGgKuZHclSVOmc3JaipJubHKg7nsRVUOlYOxZ8qPe2J2QPAk9o1LPPICj++2DOQQ==",
-        "dependencies": {
-          "Google.Api.Gax.Grpc": "[4.13.1, 5.0.0)",
-          "Google.Cloud.Iam.V1": "[3.5.0, 4.0.0)",
-          "Google.Cloud.Location": "[2.4.0, 3.0.0)",
-          "Google.LongRunning": "[3.5.0, 4.0.0)"
-        }
-      },
       "Google.Cloud.Location": {
         "type": "Transitive",
         "resolved": "2.4.0",
@@ -154,14 +136,6 @@
           "Google.Api.Gax.Grpc": "[4.13.1, 5.0.0)",
           "Google.Cloud.Iam.V1": "[3.5.0, 4.0.0)",
           "Google.Cloud.Location": "[2.4.0, 3.0.0)"
-        }
-      },
-      "Google.LongRunning": {
-        "type": "Transitive",
-        "resolved": "3.5.0",
-        "contentHash": "W8xO6FA+rG8WjKOsyIjTKjeKLcyCrjBBYeEdZ4QBkKQcxmRczbrfKhKQmdorb2V35CqXeeTbue5Na6Zkgyv8ow==",
-        "dependencies": {
-          "Google.Api.Gax.Grpc": "[4.12.1, 5.0.0)"
         }
       },
       "Google.Protobuf": {
@@ -215,8 +189,8 @@
       },
       "Microsoft.Extensions.DependencyInjection.Abstractions": {
         "type": "Transitive",
-        "resolved": "10.0.14",
-        "contentHash": "QtpQzuSZVyTPCuHW058yCs9Nj0394uUkNyFHS813nOmK9UgUdBdaprJ5PPsBgsQIpxADTsTkbaMMonykem6qdw=="
+        "resolved": "10.0.15",
+        "contentHash": "KczR2nV7ooeimtZxAawPht/FJUHnX+uoWy7y4pba+iaRQBwUM2NwtiqZg+/FpZDHUf2RkkzveGkhMTWDNzmDUA=="
       },
       "Microsoft.Extensions.Diagnostics.Abstractions": {
         "type": "Transitive",
@@ -249,10 +223,10 @@
       },
       "Microsoft.Extensions.Logging.Abstractions": {
         "type": "Transitive",
-        "resolved": "10.0.14",
-        "contentHash": "SwcbEBtkECq3D2oywvHkm46fyrX9Dd2JPWphDnHUc2+cUWR1Mdo41atAjh/9iZjgQxuvbKfZKXqostT/LZfefA==",
+        "resolved": "10.0.15",
+        "contentHash": "s5xzXGWqqlmmThMnQ1rnmL7QLwbluB2JqX9NaK8C9HPuHzN7kfmiddTRbwts5rQssATkh2B18RrofjeUD8g14A==",
         "dependencies": {
-          "Microsoft.Extensions.DependencyInjection.Abstractions": "10.0.14"
+          "Microsoft.Extensions.DependencyInjection.Abstractions": "10.0.15"
         }
       },
       "Microsoft.Extensions.Options": {
@@ -312,6 +286,11 @@
         "resolved": "7.0.0",
         "contentHash": "GLltyqEsE5/3IE+zYRP5sNa1l44qKl9v+bfdMcwg+M9qnQf47wK3H0SUR/T+3N4JEQXF3vV4CSuuo0rsg+nq2A=="
       },
+      "System.IO.Hashing": {
+        "type": "Transitive",
+        "resolved": "11.0.0",
+        "contentHash": "U+Bv2qCYt6eONi+arSP0QIp4uTO6os6uceBsqiAwruZ+Wo2HrRhO/0tj38M9URJtS+4DhAtT3ka2TGNFYsnhyQ=="
+      },
       "System.Management": {
         "type": "Transitive",
         "resolved": "7.0.2",
@@ -333,135 +312,112 @@
       "hkdfguard.abstractions": {
         "type": "Project",
         "dependencies": {
-          "HkdfGuard.Diagnostics": "[0.9.1, )"
+          "HkdfGuard.Diagnostics": "[0.9.4, )"
         }
       },
       "hkdfguard.cache": {
         "type": "Project",
         "dependencies": {
-          "HkdfGuard.Abstractions": "[0.9.1, )",
-          "HkdfGuard.Diagnostics": "[0.9.1, )",
-          "HkdfGuard.SecureFile": "[0.9.1, )"
+          "HkdfGuard.Abstractions": "[0.9.4, )",
+          "HkdfGuard.Diagnostics": "[0.9.4, )",
+          "HkdfGuard.SecureFile": "[0.9.4, )"
         }
       },
       "hkdfguard.cache.awssecretsmanager": {
         "type": "Project",
         "dependencies": {
-          "AWSSDK.SecretsManager": "[4.0.100.23, )",
-          "HkdfGuard.Abstractions": "[0.9.1, )",
-          "HkdfGuard.Cache": "[0.9.1, )"
+          "AWSSDK.SecretsManager": "[4.1.0, )",
+          "HkdfGuard.Abstractions": "[0.9.4, )",
+          "HkdfGuard.Cache": "[0.9.4, )"
         }
       },
       "hkdfguard.cache.azurekeyvault": {
         "type": "Project",
         "dependencies": {
           "Azure.Security.KeyVault.Secrets": "[4.12.0, )",
-          "HkdfGuard.Abstractions": "[0.9.1, )",
-          "HkdfGuard.Cache": "[0.9.1, )"
+          "HkdfGuard.Abstractions": "[0.9.4, )",
+          "HkdfGuard.Cache": "[0.9.4, )"
         }
       },
       "hkdfguard.cache.googlesecretmanager": {
         "type": "Project",
         "dependencies": {
           "Google.Cloud.SecretManager.V1": "[3.0.0, )",
-          "HkdfGuard.Abstractions": "[0.9.1, )",
-          "HkdfGuard.Cache": "[0.9.1, )"
+          "HkdfGuard.Abstractions": "[0.9.4, )",
+          "HkdfGuard.Cache": "[0.9.4, )"
         }
       },
       "hkdfguard.cache.hashicorpvault": {
         "type": "Project",
         "dependencies": {
-          "HkdfGuard.Abstractions": "[0.9.1, )",
-          "HkdfGuard.Cache": "[0.9.1, )",
-          "HkdfGuard.Integration.HashiCorpVault": "[0.9.1, )"
+          "HkdfGuard.Abstractions": "[0.9.4, )",
+          "HkdfGuard.Cache": "[0.9.4, )",
+          "HkdfGuard.Integration.HashiCorpVault": "[0.9.4, )"
         }
       },
       "hkdfguard.cache.jsonsecretsfile": {
         "type": "Project",
         "dependencies": {
-          "HkdfGuard.Abstractions": "[0.9.1, )",
-          "HkdfGuard.Cache": "[0.9.1, )",
-          "HkdfGuard.Diagnostics": "[0.9.1, )",
-          "HkdfGuard.SecureFile": "[0.9.1, )"
+          "HkdfGuard.Abstractions": "[0.9.4, )",
+          "HkdfGuard.Cache": "[0.9.4, )",
+          "HkdfGuard.Diagnostics": "[0.9.4, )",
+          "HkdfGuard.SecureFile": "[0.9.4, )"
         }
       },
-      "hkdfguard.cryptoprovider.aesgcm256": {
+      "hkdfguard.cryptoprovider.managed": {
         "type": "Project",
         "dependencies": {
-          "HkdfGuard.Abstractions": "[0.9.1, )",
-          "HkdfGuard.Diagnostics": "[0.9.1, )"
+          "HkdfGuard.Abstractions": "[0.9.4, )",
+          "HkdfGuard.Diagnostics": "[0.9.4, )"
         }
       },
       "hkdfguard.dataencryptionkey": {
         "type": "Project",
         "dependencies": {
-          "HkdfGuard.Abstractions": "[0.9.1, )",
-          "HkdfGuard.Diagnostics": "[0.9.1, )"
+          "HkdfGuard.Abstractions": "[0.9.4, )",
+          "HkdfGuard.Diagnostics": "[0.9.4, )"
         }
       },
       "hkdfguard.diagnostics": {
         "type": "Project",
         "dependencies": {
-          "Microsoft.Extensions.Logging.Abstractions": "[10.0.14, )"
+          "Microsoft.Extensions.Logging.Abstractions": "[10.0.15, )"
         }
       },
       "hkdfguard.integration.hashicorpvault": {
         "type": "Project",
         "dependencies": {
-          "HkdfGuard.Abstractions": "[0.9.1, )",
-          "Microsoft.Extensions.Logging.Abstractions": "[10.0.14, )"
+          "HkdfGuard.Abstractions": "[0.9.4, )",
+          "HkdfGuard.SecureFile": "[0.9.4, )",
+          "Microsoft.Extensions.Logging.Abstractions": "[10.0.15, )"
         }
       },
-      "hkdfguard.keywrapping.awskms": {
+      "hkdfguard.native": {
         "type": "Project",
         "dependencies": {
-          "AWSSDK.KeyManagementService": "[4.0.101.2, )",
-          "HkdfGuard.Abstractions": "[0.9.1, )",
-          "HkdfGuard.SecureFile": "[0.9.1, )"
+          "HkdfGuard.Abstractions": "[0.9.4, )",
+          "HkdfGuard.CryptoProvider.Managed": "[0.9.4, )",
+          "HkdfGuard.Diagnostics": "[0.9.4, )",
+          "HkdfGuard.Native.Interop": "[0.9.4, )"
         }
       },
-      "hkdfguard.keywrapping.azurekeyvault": {
+      "hkdfguard.native.interop": {
         "type": "Project",
         "dependencies": {
-          "Azure.Security.KeyVault.Keys": "[4.10.2, )",
-          "HkdfGuard.Abstractions": "[0.9.1, )",
-          "HkdfGuard.SecureFile": "[0.9.1, )"
-        }
-      },
-      "hkdfguard.keywrapping.googlekms": {
-        "type": "Project",
-        "dependencies": {
-          "Google.Cloud.Kms.V1": "[3.27.0, )",
-          "HkdfGuard.Abstractions": "[0.9.1, )",
-          "HkdfGuard.SecureFile": "[0.9.1, )"
-        }
-      },
-      "hkdfguard.keywrapping.hashicorpvault": {
-        "type": "Project",
-        "dependencies": {
-          "HkdfGuard.Abstractions": "[0.9.1, )",
-          "HkdfGuard.Integration.HashiCorpVault": "[0.9.1, )",
-          "HkdfGuard.SecureFile": "[0.9.1, )"
-        }
-      },
-      "hkdfguard.keywrapping.v1": {
-        "type": "Project",
-        "dependencies": {
-          "HkdfGuard.Abstractions": "[0.9.1, )",
-          "HkdfGuard.Diagnostics": "[0.9.1, )"
+          "HkdfGuard.Abstractions": "[0.9.4, )"
         }
       },
       "hkdfguard.pipeline": {
         "type": "Project",
         "dependencies": {
-          "HkdfGuard.Abstractions": "[0.9.1, )",
-          "HkdfGuard.Cache": "[0.9.1, )"
+          "HkdfGuard.Abstractions": "[0.9.4, )",
+          "HkdfGuard.Cache": "[0.9.4, )"
         }
       },
       "hkdfguard.securefile": {
         "type": "Project",
         "dependencies": {
-          "HkdfGuard.Abstractions": "[0.9.1, )"
+          "HkdfGuard.Abstractions": "[0.9.4, )"
         }
       }
     }

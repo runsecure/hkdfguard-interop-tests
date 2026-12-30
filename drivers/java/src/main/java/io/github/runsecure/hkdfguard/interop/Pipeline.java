@@ -26,7 +26,6 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Base64;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -122,7 +121,7 @@ final class Pipeline {
             }
         }
 
-        try (var missing = new InMemorySecretPipelineWriter(pipeline, fixtures.missing(), fixtures.store())) {
+        try (var missing = new InMemorySecretPipelineWriter(pipeline, fixtures.missing(), fixtures.store(), true)) {
             try {
                 await(missing.pullSecretsAsync());
                 throw new IllegalStateException("pipeline: pulling secrets the store holds no value for succeeded");
@@ -138,11 +137,10 @@ final class Pipeline {
 
     /**
      * Writes the pipeline key through writeDekAsync, as the wrap tool's --dek-stdin reads it, into a
-     * buffer of its own, and decodes it into dek: so every wrapper's key file comes from those bytes,
-     * and every consumer's DEK check proves them. Checks they are exactly the key's 44 base64
-     * characters as ASCII, without a line ending. The JVM can't pin the buffer; it is zeroed.
+     * buffer of its own, and checks it is exactly the key's 44 base64 characters as ASCII, without a
+     * line ending. The JVM can't pin the buffer; it is zeroed.
      */
-    static void readDekThroughWriteDek(PipelineDataProtector pipeline, byte[] dek) throws Exception {
+    static void checkWriteDek(PipelineDataProtector pipeline) throws Exception {
         var ascii = new byte[KEY_BASE64_LENGTH];
         try {
             var buffer = new FixedBuffer(ascii);
@@ -158,15 +156,6 @@ final class Pipeline {
             if (written != KEY_BASE64_LENGTH || !same) {
                 throw new IllegalStateException("writeDekAsync wrote " + written + " bytes, not the key's " + KEY_BASE64_LENGTH + " base64 characters");
             }
-            int length;
-            try {
-                length = Base64.getDecoder().decode(ascii, dek);
-            } catch (IllegalArgumentException e) {
-                length = -1;
-            }
-            if (length != dek.length) {
-                throw new IllegalStateException("The pipeline key isn't " + dek.length + " bytes.");
-            }
         } finally {
             ArrayUtility.zeroMemory(ascii);
         }
@@ -181,7 +170,7 @@ final class Pipeline {
         var folder = dir.resolve(PIPELINE_DIR);
         KeyFileTrust trust;
         try {
-            trust = Wrappers.keyFileTrust();
+            trust = Settings.keyFileTrust();
         } catch (Exception e) {
             checks.fail("pipeline: trusting this account: " + describe(e));
             return;
@@ -474,7 +463,11 @@ final class Pipeline {
         private final Map<String, String> store;
 
         InMemorySecretPipelineWriter(PipelineDataProtector protector, List<String> secretNames, Map<String, String> store) {
-            super(protector, secretNames, name -> STORE_NAME.matcher(name).matches());
+            this(protector, secretNames, store, false);
+        }
+
+        InMemorySecretPipelineWriter(PipelineDataProtector protector, List<String> secretNames, Map<String, String> store, boolean allowPartial) {
+            super(protector, secretNames, name -> STORE_NAME.matcher(name).matches(), allowPartial);
             this.store = store;
         }
 

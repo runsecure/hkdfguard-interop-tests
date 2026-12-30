@@ -6,8 +6,8 @@ import (
 	"github.com/runsecure/hkdfguard-go/securefile"
 )
 
-// keyFileTrust trusts this account to have written the key files it reads, as well as
-// Administrators: the matrix writes and reads every key file as one account. Never trust an
+// keyFileTrust trusts this account to have written the secrets files it reads, as well as
+// Administrators: the matrix writes and reads every file as one account. Never trust an
 // application's own account outside a test or developer host.
 func keyFileTrust() (securefile.KeyFileTrust, error) {
 	token, err := syscall.OpenCurrentProcessToken()

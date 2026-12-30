@@ -1,27 +1,29 @@
 #!/usr/bin/env python3
 """Runs the HkdfGuard interop matrix on this host: builds every driver, has each producer write a
-release (pipeline-encrypted secrets plus a key file wrapped by one key wrapper), then has every
-consumer read every release with its own port of the same wrapper. Each consumer also reads each
+release (pipeline-encrypted secrets plus a key file the native tool wraps) for each AEAD algorithm,
+then has every consumer read every release with its own port. Each consumer also reads each
 configured remote secret store through its own port of that store's cache. Prints a producer x
-consumer grid per wrapper, a wrapper x producer grid checking that every producer lays out its secrets
-pipeline JSON byte for byte as the .NET port does, a store x consumer grid for the caches, and exits
-non-zero if any cell fails.
+consumer grid per algorithm, an algorithm x producer grid checking that every producer lays out its
+secrets pipeline JSON byte for byte as the .NET port does, a store x consumer grid for the caches, and
+exits non-zero if any cell fails.
 
 Standard library only, so it runs before any driver's dependencies are installed:
 
-    python scripts/run_matrix.py                 # build, then run every configured wrapper and cache
+    python scripts/run_matrix.py                 # build, then run both algorithms and every configured cache
     python scripts/run_matrix.py --skip-build    # reuse the last build
     python scripts/run_matrix.py --producers go --consumers dotnet,java
-    python scripts/run_matrix.py --wrappers awskms,googlekms --settings ../hkdfguard-dotnet/aws.runsettings
+    python scripts/run_matrix.py --algorithms chachapoly --settings ../hkdfguard-dotnet/aws.runsettings
 
-The native wrapper needs the service's KEK provisioned on this host; the network wrappers and caches
-need the HKDFGUARD_TEST_* settings each port's own integration tests read (see the README).
+It needs the native package, the service's KEK provisioned on this host and, on Linux and Windows, the
+folder the ports' provisioning scripts make for test key files; the caches need the HKDFGUARD_TEST_*
+settings each port's own integration tests read (see the README).
 """
 
 from __future__ import annotations
 
 import argparse
 import ctypes
+import getpass
 import json
 import os
 import re
@@ -37,21 +39,15 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 DRIVERS = ROOT / "drivers"
+JAVA_BUILD = DRIVERS / "java" / "target" / "matrix"  # apart from target/classes, which an editor may compile into
 FIXTURES = ROOT / "fixtures" / "secrets.json"
 DEFAULT_SERVICE = "com.hkdfguard.integration.test.221"  # the test KEK every port's provisioning script creates
 PRODUCERS = ["dotnet", "go", "java", "node", "python"]
 CONSUMERS = ["dotnet", "go", "java", "node", "python"]
 WINDOWS = sys.platform == "win32"
 
-# Each key wrapper, and the settings without which it can't run. The native wrapper needs only the
-# KEK on this host. The network wrappers read the same variables as each port's integration tests.
-WRAPPERS: dict[str, list[str]] = {
-    "native": [],
-    "awskms": ["HKDFGUARD_TEST_AWS_KMS_KEY_ID"],
-    "azurekeyvault": ["HKDFGUARD_TEST_AZURE_WRAP_KEY_ID", "HKDFGUARD_TEST_AZURE_SIGN_KEY_ID"],
-    "googlekms": ["HKDFGUARD_TEST_GOOGLE_KMS_KEY_NAME"],
-    "hashicorpvault": ["HKDFGUARD_TEST_VAULT_TRANSIT_KEY", "HKDFGUARD_TEST_VAULT_TOKEN"],
-}
+# The AEAD algorithms a release's DEK may be used with, by the native tool's names for them.
+ALGORITHMS = ["aesgcm256", "chachapoly"]
 
 # Each remote secret cache, and its settings. The expected JSON is required: a cache read is only
 # checked against what the store is known to hold, never just for being non-empty.
@@ -137,7 +133,7 @@ def build(repos: Path, drivers: set[str]) -> None:
         ],
         "java": [
             ([str(mvnw), "-q", "-B", "install", "-DskipTests"], repos / "hkdfguard-java"),
-            ([str(mvnw), "-q", "-B", "-f", str(DRIVERS / "java" / "pom.xml"), "package"], ROOT),
+            ([str(mvnw), "-q", "-B", "-f", str(DRIVERS / "java" / "pom.xml"), f"-Ddriver.build.directory={JAVA_BUILD}", "package"], ROOT),
         ],
     }
     for driver in sorted(drivers):
@@ -156,14 +152,14 @@ def command_for(driver: str) -> list[str]:
         "python": [tool("uv"), "run", "--no-sync", "--project", str(DRIVERS / "python"), "python", str(DRIVERS / "python" / "interop.py")],
         "dotnet": [tool("dotnet"), str(DRIVERS / "dotnet" / "out" / "HkdfGuard.Interop.dll")],
         "java": [java(), "--enable-native-access=ALL-UNNAMED", "-cp",
-                 os.pathsep.join([str(DRIVERS / "java" / "target" / "classes"), str(DRIVERS / "java" / "target" / "lib" / "*")]),
+                 os.pathsep.join([str(JAVA_BUILD / "classes"), str(JAVA_BUILD / "lib" / "*")]),
                  "io.github.runsecure.hkdfguard.interop.Main"],
     }[driver]
 
 
 def long_path(path: str) -> str:
-    """`path` with any 8.3 short name expanded: %TEMP% can be one (C:\\Users\\RUNNER~1\\...), and
-    the native library refuses a key file whose path holds one."""
+    """`path` with any 8.3 short name (RUNNER~1) expanded: the native library refuses a key file whose
+    path holds one."""
     size = ctypes.windll.kernel32.GetLongPathNameW(path, None, 0)
     if size == 0:
         return path
@@ -172,30 +168,55 @@ def long_path(path: str) -> str:
     return buffer.value
 
 
-def work_directory() -> Path:
-    """A fresh folder every wrapper will accept key files from.
+def windows_key_file_root() -> Path:
+    """The first folder the native library may read key files beneath: the machine policy's
+    KeyRootPaths, or the library's default."""
+    import winreg
 
-    Windows: under the temp folder by its long path, made with a plain mkdir so it inherits the
-    temp folder's ACL. tempfile.mkdtemp's 0o700 gives it a protected DACL with an OWNER RIGHTS entry,
-    which the network wrappers' key file check refuses. Linux refuses a key file under any group- or
-    world-writable directory, sticky or not, so never /tmp: a private folder under $XDG_RUNTIME_DIR
-    or ~/.cache instead.
-    """
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"Software\Policies\HkdfGuard", 0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as key:
+            value, _ = winreg.QueryValueEx(key, "KeyRootPaths")
+    except FileNotFoundError:
+        return Path(os.environ.get("SystemRoot", r"C:\Windows")).anchor / Path("HkdfGuardKeys")
+    roots = [root for entry in value if (root := entry.strip().replace("/", "\\").rstrip("\\"))] if isinstance(value, list) else []
+    if not roots:
+        sys.exit(r"HKLM\Software\Policies\HkdfGuard\KeyRootPaths lists no folder, so the native library refuses every key file")
+    return Path(roots[0])
+
+
+def key_file_folder() -> Path:
+    """The folder to make the releases in. The native library reads a key file, and the tool writes
+    one, only beneath a key file root, so never the temp folder. On Linux and Windows only an
+    administrator can write in a root, and every port's provisioning script makes the folder the ports'
+    integration tests use, <root>/<user>-tests, for the account that runs them; this uses it too. On
+    macOS the development root is the account's own ~/.hkdfguard."""
     if WINDOWS:
-        directory = Path(long_path(os.path.realpath(tempfile.gettempdir()))) / f"hkdfguard-interop-{uuid.uuid4().hex}"
+        return windows_key_file_root() / f"{getpass.getuser()}-tests"
+    if sys.platform.startswith("linux"):
+        return Path("/var/lib/hkdfguard/keys") / f"{getpass.getuser()}-tests"
+    import pwd
+
+    # The home folder of the user database, as the library reads it, not $HOME.
+    folder = Path(pwd.getpwuid(os.geteuid()).pw_dir) / ".hkdfguard" / "interop-tests"
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return folder
+
+
+def work_directory(base: Path) -> Path:
+    """A fresh folder in base for this run's releases. On Windows it is a plain mkdir, so it inherits
+    base's ACL: tempfile.mkdtemp's 0o700 gives it an OWNER RIGHTS entry, which the ports' secrets file
+    check refuses."""
+    if WINDOWS:
+        directory = Path(long_path(str(base))) / f"interop-{uuid.uuid4().hex}"
         directory.mkdir()
         return directory
-    if sys.platform.startswith("linux"):
-        base = Path(os.environ.get("XDG_RUNTIME_DIR") or Path.home() / ".cache" / "hkdfguard-interop")
-        base.mkdir(mode=0o700, parents=True, exist_ok=True)
-        return Path(tempfile.mkdtemp(prefix="hkdfguard-interop-", dir=base)).resolve()
-    return Path(os.path.realpath(tempfile.mkdtemp(prefix="hkdfguard-interop-")))
+    return Path(tempfile.mkdtemp(prefix="interop-", dir=base)).resolve()
 
 
-def release_directory(work: Path, wrapper: str, producer: str) -> Path:
-    """The folder one producer writes one wrapper's release to, made here so every producer gets
+def release_directory(work: Path, algorithm: str, producer: str) -> Path:
+    """The folder one producer writes one algorithm's release to, made here so every producer gets
     the same permissions (see work_directory)."""
-    directory = work / wrapper / producer
+    directory = work / algorithm / producer
     directory.mkdir(parents=True, **({} if WINDOWS else {"mode": 0o700}))
     return directory
 
@@ -267,24 +288,23 @@ def system_tar_present() -> bool:
     return shutil.which("tar") is not None
 
 
-def selected(requested: str | None, known: dict[str, list[str]], env: dict[str, str], what: str,
+def selected(requested: str | None, known: dict[str, list[str]], env: dict[str, str],
              parser: argparse.ArgumentParser) -> tuple[list[str], list[str]]:
-    """The wrappers or caches to run, and a note for each configured-out one. Named explicitly, a
-    missing setting is an error; by default, an unconfigured one is skipped and said so, never
-    reported as passed."""
+    """The caches to run, and a note for each configured-out one. Named explicitly, a missing setting
+    is an error; by default, an unconfigured one is skipped and said so, never reported as passed."""
     if requested is not None:
         names = [n for n in requested.split(",") if n]
         unknown = set(names) - set(known)
         if unknown:
-            parser.error(f"unknown {what}(s): {', '.join(sorted(unknown))}")
+            parser.error(f"unknown cache(s): {', '.join(sorted(unknown))}")
         for name in names:
             if missing := [v for v in known[name] if not env.get(v)]:
-                parser.error(f"{what} {name} needs {', '.join(missing)}: set them, or pass --settings")
+                parser.error(f"cache {name} needs {', '.join(missing)}: set them, or pass --settings")
         return names, []
     names, skipped = [], []
     for name, variables in known.items():
         if missing := [v for v in variables if not env.get(v)]:
-            skipped.append(f"skip {what} {name}: {', '.join(missing)} not set")
+            skipped.append(f"skip cache {name}: {', '.join(missing)} not set")
         else:
             names.append(name)
     return names, skipped
@@ -297,10 +317,12 @@ def main() -> int:
     parser.add_argument("--repos", type=Path, default=ROOT.parent, help="the folder holding the sibling hkdfguard-* checkouts")
     parser.add_argument("--producers", default=",".join(PRODUCERS))
     parser.add_argument("--consumers", default=",".join(CONSUMERS))
-    parser.add_argument("--wrappers", help=f"key wrappers to run (default: every configured one of {', '.join(WRAPPERS)})")
+    parser.add_argument("--algorithms", default=",".join(ALGORITHMS), help="AEAD algorithms to run (default: %(default)s)")
     parser.add_argument("--caches", help=f"remote caches to run (default: every configured one of {', '.join(CACHES)}); '' for none")
     parser.add_argument("--settings", type=Path, action="append", default=[],
                         help="a .runsettings or .test.properties file of HKDFGUARD_TEST_* settings; repeatable. The environment wins")
+    parser.add_argument("--work", type=Path, help="an existing folder, beneath a key file root and writable by this account only, to make "
+                        "the releases in (default: the one the ports' integration tests use)")
     parser.add_argument("--skip-build", action="store_true")
     parser.add_argument("--keep", action="store_true", help="keep the releases folder for inspection")
     args = parser.parse_args()
@@ -311,56 +333,61 @@ def main() -> int:
     if unknown:
         parser.error(f"unknown driver(s): {', '.join(sorted(unknown))}")
 
+    algorithms = [a for a in args.algorithms.split(",") if a]
+    if not algorithms or set(algorithms) - set(ALGORITHMS):
+        parser.error(f"--algorithms takes one or more of {', '.join(ALGORITHMS)}")
+
     # Settings go to the drivers' environment only; their values are never printed.
     env = dict(os.environ)
     for path in args.settings:
         for name, value in read_settings(path).items():
             env.setdefault(name, value)
-    wrappers, skipped = selected(args.wrappers, WRAPPERS, env, "wrapper", parser)
-    caches, skipped_caches = selected(args.caches, CACHES, env, "cache", parser)
-    if "native" in wrappers and not Path(args.cli).is_file():
-        parser.error(f"the native hkdfguard tool is not at {args.cli}; pass --cli or set HKDFGUARD_CLI, or leave native out of --wrappers")
-    if not wrappers:
-        parser.error("no key wrapper to run")
+    caches, skipped = selected(args.caches, CACHES, env, parser)
+    if not Path(args.cli).is_file():
+        parser.error(f"the native hkdfguard tool is not at {args.cli}; pass --cli or set HKDFGUARD_CLI")
+    base = args.work.resolve() if args.work else key_file_folder()
+    if not base.is_dir():
+        parser.error(f"{base} is missing: run a port's test key provisioning script as an administrator to make it, "
+                     "or pass --work with a folder beneath a key file root")
     if not system_tar_present():
         parser.error("the system tar is missing: every driver unpacks the secrets pipeline's archive with it")
     expected_json = expected_pipeline_json(json.loads(FIXTURES.read_text(encoding="utf-8")))
-    for note in skipped + skipped_caches:
+    for note in skipped:
         print(note, flush=True)
 
     if not args.skip_build:
         build(args.repos.resolve(), set(producers) | set(consumers))
 
-    work = work_directory()
+    work = work_directory(base)
     print(f"service {args.service}, releases in {work}", flush=True)
-    cells: dict[str, dict[tuple[str, str], Cell]] = {w: {} for w in wrappers}
-    layout_cells: dict[tuple[str, str], Cell] = {}  # (wrapper, producer): its pipeline JSON's layout
+    cells: dict[str, dict[tuple[str, str], Cell]] = {a: {} for a in algorithms}
+    layout_cells: dict[tuple[str, str], Cell] = {}  # (algorithm, producer): its pipeline JSON's layout
     cache_cells: dict[tuple[str, str], Cell] = {}
     failures: list[str] = []
     readable: dict[str, Path] = {}  # per consumer, a release it read, to build its cache's key ring over
     started = time.monotonic()
     try:
-        for w in wrappers:
+        for a in algorithms:
             for p in producers:
-                directory = release_directory(work, w, p)
-                made = invoke(p, ["produce", "--wrapper", w, "--service", args.service, "--fixtures", str(FIXTURES),
+                directory = release_directory(work, a, p)
+                made = invoke(p, ["produce", "--algorithm", a, "--service", args.service, "--fixtures", str(FIXTURES),
                                   "--dir", str(directory), "--cli", args.cli], env)
-                print(f"produce {w} {p}: {made.summary}", flush=True)
+                print(f"produce {a} {p}: {made.summary}", flush=True)
                 if not made.ok:
-                    failures.append(f"### produce {w} {p}\n{made.output}")
+                    failures.append(f"### produce {a} {p}\n{made.output}")
                     continue
-                layout = layout_cells[w, p] = check_pipeline_json(directory, expected_json)
-                print(f"  pipeline JSON {w} {p}: {layout.summary}", flush=True)
+                layout = layout_cells[a, p] = check_pipeline_json(directory, expected_json)
+                print(f"  pipeline JSON {a} {p}: {layout.summary}", flush=True)
                 if not layout.ok:
-                    failures.append(f"### pipeline JSON written by {p} for {w}\n{layout.output}")
+                    failures.append(f"### pipeline JSON written by {p} for {a}\n{layout.output}")
                 for c in consumers:
-                    cell = cells[w][p, c] = invoke(c, ["consume", "--wrapper", w, "--service", args.service,
+                    cell = cells[a][p, c] = invoke(c, ["consume", "--algorithm", a, "--service", args.service,
                                                         "--fixtures", str(FIXTURES), "--dir", str(directory)], env)
-                    print(f"  {c} <- {w} {p}: {cell.summary}", flush=True)
+                    print(f"  {c} <- {a} {p}: {cell.summary}", flush=True)
                     if cell.ok:
                         readable.setdefault(c, directory)
                     else:
-                        failures.append(f"### {c} reading the {w} {p} release\n{cell.output}")
+                        failures.append(f"### {c} reading the {a} {p} release\n{cell.output}")
 
         for s in caches:
             for c in consumers:
@@ -368,7 +395,7 @@ def main() -> int:
                     failures.append(f"### {c} reading {s}\nno release {c} could read to build a key ring over")
                     continue
                 directory = readable[c]
-                cell = cache_cells[s, c] = invoke(c, ["cache", "--store", s, "--wrapper", directory.parent.name, "--service",
+                cell = cache_cells[s, c] = invoke(c, ["cache", "--store", s, "--algorithm", directory.parent.name, "--service",
                                                       args.service, "--fixtures", str(FIXTURES), "--dir", str(directory)], env)
                 print(f"cache {s} {c}: {cell.summary}", flush=True)
                 if not cell.ok:
@@ -377,20 +404,20 @@ def main() -> int:
         if not args.keep:
             shutil.rmtree(work, ignore_errors=True)
 
-    tables = [f"#### {w}\n\n" + grid("producer \\ consumer", producers, consumers, cells[w]) for w in wrappers]
-    tables.append("#### pipeline JSON layout\n\n" + grid("wrapper \\ producer", wrappers, producers, layout_cells))
+    tables = [f"#### {a}\n\n" + grid("producer \\ consumer", producers, consumers, cells[a]) for a in algorithms]
+    tables.append("#### pipeline JSON layout\n\n" + grid("algorithm \\ producer", algorithms, producers, layout_cells))
     if caches:
         tables.append("#### remote caches\n\n" + grid("store \\ consumer", caches, consumers, cache_cells))
     report = "\n\n".join(tables)
     count = sum(len(c) for c in cells.values()) + len(layout_cells) + len(cache_cells)
     print(f"\n{report}\n\n{count} cells in {time.monotonic() - started:.0f}s")
-    for note in skipped + skipped_caches:
+    for note in skipped:
         print(note)
     for failure in failures:
         print(f"\n{failure}")
     if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(summary, "a", encoding="utf-8") as f:
-            f.write(f"## HkdfGuard interop ({sys.platform})\n\n{report}\n\n" + "\n".join(skipped + skipped_caches) + "\n\n"
+            f.write(f"## HkdfGuard interop ({sys.platform})\n\n{report}\n\n" + "\n".join(skipped) + "\n\n"
                     + "\n\n".join(fenced(x) for x in failures) + "\n")
     return 1 if failures else 0
 

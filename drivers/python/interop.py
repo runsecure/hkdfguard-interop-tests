@@ -1,7 +1,7 @@
 """The Python driver for the HkdfGuard interop matrix: it produces a release (pipeline encryption plus a
-key file wrapped by one key wrapper, and the secrets pipeline writer's files, JSON and tar archive),
-consumes any driver's release with its own port of the same wrapper and caches, and reads a remote
-secret store through its cache over that release's key ring. See the repository README for the
+key file the native tool wraps, and the secrets pipeline writer's files, JSON and tar archive),
+consumes any driver's release with its own port's key ring and caches, and reads a remote secret
+store through its cache over that release's key ring. See the repository README for the
 contract every driver follows."""
 
 from __future__ import annotations
@@ -9,7 +9,6 @@ from __future__ import annotations
 import argparse
 import base64
 import contextlib
-import hashlib
 import json
 import os
 import re
@@ -22,20 +21,19 @@ from pathlib import Path
 from typing import IO, Any, Callable
 from urllib.parse import urlsplit
 
-from hkdfguard.abstractions import (ArrayUtility, AuthenticationTagMismatchError, EncryptedFormatProvider, KeyNotFoundError, KeyWrapper,
-                                    PipelineDataProtector, ProtectedConfigurationPurpose, ProtectedReadOnlyCache, WrappedKeyLimits)
+from hkdfguard.abstractions import (AeadAlgorithm, ArrayUtility, AuthenticationTagMismatchError, EncryptedFormatProvider, KeyNotFoundError,
+                                    ProtectedConfigurationPurpose, ProtectedReadOnlyCache)
 from hkdfguard.cache import FilePerSecretCache, ProtectedCache
 from hkdfguard.cache.jsonsecretsfile import JsonSecretsFileReadOnlyCache
-from hkdfguard.cryptoprovider.aesgcm256 import AesGcmCryptoProviderFactory, AesGcmPipelineDataProtector
+from hkdfguard.cryptoprovider.managed import PipelineDataProtector
 from hkdfguard.dataencryptionkey import DefaultFormatProvider, KeyRing, KeyRingBuilder
-from hkdfguard.keywrapping.v1 import NativeHkdfKeyWrapperV1
+from hkdfguard.native import NativeCryptoProviderFactory
 from hkdfguard.pipeline import SecretPipelineWriter, SecretRequest
 from hkdfguard.securefile import KeyFileTrust
 
 RELEASE_FILE = "release.json"
 KEY_FILE = "dek.wrapped"
 SECRETS_DIR = "secrets"
-KEY_SIZE = 32
 FORMAT = re.compile(r"^(enc::v\d+::)(.+)$", re.DOTALL)
 # The base64 of a 32-byte key: 44 ASCII characters, no line ending.
 KEY_BASE64_LENGTH = 44
@@ -49,66 +47,43 @@ PIPELINE_FILES_DIR = "files"
 PIPELINE_UNPACKED_DIR = "unpacked"
 CONSUMER_DIR = "consumed-by-python"
 
-NATIVE = "native"
-# The context every port's integration tests bind their key files to, so the matrix runs under the
-# IAM, key and token policies already written for those tests.
-WRAP_CONTEXT = "hkdfguard.integrationtest"
-# The one those tests check a key file is refused under.
-OTHER_CONTEXT = "hkdfguard.integrationtest.other"
-DEFAULT_VAULT_ADDRESS = "http://127.0.0.1:8200"
+# The algorithms a release's DEK may be used with, by the names the native tool gives them.
+ALGORITHMS = {"aesgcm256": AeadAlgorithm.AES_256_GCM, "chachapoly": AeadAlgorithm.CHACHA20_POLY1305}
 
 # A key no test secret holds.
 MISSING_KEY = "hkdfguard-interop-missing"
 INTEGER = re.compile(r"^-?[0-9]{1,15}$")
 
 
-def produce(wrapper_name: str, service: str, fixtures: dict[str, Any], directory: Path, cli: str) -> None:
+def produce(algorithm_name: str, service: str, fixtures: dict[str, Any], directory: Path, cli: str) -> None:
     """Does what a release pipeline does: encrypts every fixture under a fresh pipeline key, writes the
-    values and the secrets pipeline writer's output, and wraps the key into the key file - by having
-    write_dek write it into the native tool's standard input, or through a network key wrapper in
-    this process."""
-    pipeline = AesGcmPipelineDataProtector(DefaultFormatProvider(), fixtures["keyVersion"])
-    raw = bytearray(KEY_SIZE)
+    values and the secrets pipeline writer's output, and wraps the key into the key file by having
+    write_dek write it into the native tool's standard input."""
+    pipeline = PipelineDataProtector(DefaultFormatProvider(), fixtures["keyVersion"], ALGORITHMS[algorithm_name])
     try:
         values = {s["identifier"]: pipeline.encrypt(s["plaintext"], s["identifier"]) for s in fixtures["secrets"]}
 
-        read_dek_through_write_dek(pipeline, raw)
-        # Test only: a hash of the DEK, so every consumer can prove it unwrapped this same key. Never
-        # record anything derived from a DEK beside its key file in a real pipeline.
-        dek_sha256 = hashlib.sha256(raw).hexdigest()
+        check_write_dek(pipeline)
 
         # The matrix creates the folder, so this is a no-op there. Never with mode 0o700 on Windows:
-        # Python 3.13+ gives such a folder an owner-only protected ACL, which the network wrappers'
-        # key file checks refuse.
+        # Python 3.13+ gives such a folder an owner-only protected ACL, which the caches' file checks
+        # refuse.
         directory.mkdir(**({} if os.name == "nt" else {"mode": 0o700}), parents=True, exist_ok=True)
         write_secret_files(pipeline, fixtures, directory / SECRETS_DIR)
         write_pipeline(pipeline, fixtures["pipeline"], directory)
-        path = directory / KEY_FILE
-        if wrapper_name == NATIVE:
-            wrap_natively(cli, path, service, pipeline)
-        else:
-            with contextlib.ExitStack() as stack:
-                wrapper = new_wrapper(wrapper_name, service, WRAP_CONTEXT, stack)
-                wrapped = bytearray(WrappedKeyLimits.MAX_BYTES)
-                try:
-                    written = wrapper.wrap(raw, wrapped)
-                except Exception as error:
-                    raise RuntimeError(f"wrapping the pipeline key: {type(error).__name__}: {error}") from error
-                with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0), 0o600), "wb") as file:
-                    file.write(wrapped[:written])
+        wrap_natively(cli, directory / KEY_FILE, service, pipeline)
 
-        release = {"producer": "python", "wrapper": wrapper_name, "service": service, "keyVersion": fixtures["keyVersion"],
-                   "dekSha256": dek_sha256, "values": values}
+        release = {"producer": "python", "algorithm": algorithm_name, "service": service, "keyVersion": fixtures["keyVersion"],
+                   "values": values}
         release_path = directory / RELEASE_FILE
         release_path.write_text(json.dumps(release, ensure_ascii=False, indent=2), encoding="utf-8")
         os.chmod(release_path, 0o600)
         print(f"OK produced {len(values)} secrets and {len(fixtures['pipeline']['secrets'])} pipeline secrets in {directory}")
     finally:
-        ArrayUtility.zero_memory(raw)
         pipeline.close()
 
 
-def wrap_natively(cli: str, path: Path, service: str, pipeline: AesGcmPipelineDataProtector) -> None:
+def wrap_natively(cli: str, path: Path, service: str, pipeline: PipelineDataProtector) -> None:
     """Writes the pipeline key with write_dek straight into the standard input of
     ``hkdfguard wrap --dek-stdin``: never an argument or an environment variable, and never a copy
     here. The pipe is unbuffered, so no buffer of Popen's holds the key either. Closing its input is
@@ -119,6 +94,7 @@ def wrap_natively(cli: str, path: Path, service: str, pipeline: AesGcmPipelineDa
         pipeline.write_dek(wrap.stdin)
     finally:
         wrap.stdin.close()
+        wrap.stdin = None  # or communicate would flush the closed pipe, which raises ValueError
     stdout, stderr = wrap.communicate()
     if wrap.returncode != 0:
         output = (stdout + stderr).decode(errors="replace").strip()
@@ -146,33 +122,26 @@ class _KeyBuffer:
         pass
 
 
-def read_dek_through_write_dek(pipeline: AesGcmPipelineDataProtector, dek: bytearray) -> None:
+def check_write_dek(pipeline: PipelineDataProtector) -> None:
     """Writes the pipeline key through write_dek, as the wrap tool's --dek-stdin reads it, into a
-    buffer here, and decodes it into ``dek``: so every wrapper's key file comes from those bytes, and
-    every consumer's DEK check proves them. Checks they are exactly the key's 44 base64 characters as
-    ASCII, without a line ending. Decoding leaves the DEK in an immutable bytes object that can't be
-    zeroed, as every base64 decode in CPython does; acceptable for a throwaway test key only."""
+    buffer here, and checks it is exactly the key's 44 base64 characters as ASCII, without a line
+    ending."""
     ascii_key = bytearray(KEY_BASE64_LENGTH + 2)
     try:
         destination = _KeyBuffer(ascii_key)
         pipeline.write_dek(destination)
         written = destination.written
-        key = pipeline.get_key_as_base64()
-        if written != KEY_BASE64_LENGTH or memoryview(ascii_key)[:written] != key:
+        if written != KEY_BASE64_LENGTH or memoryview(ascii_key)[:written] != pipeline.get_key_as_base64():
             raise RuntimeError(f"write_dek wrote {written} bytes, not the key's {KEY_BASE64_LENGTH} base64 characters")
-        decoded = base64.b64decode(memoryview(ascii_key)[:written], validate=True)
-        if len(decoded) != KEY_SIZE:
-            raise RuntimeError("The pipeline key isn't 32 bytes.")
-        dek[:] = decoded
     finally:
         ArrayUtility.zero_memory(ascii_key)
 
 
-def consume(wrapper_name: str, service: str, fixtures: dict[str, Any], directory: Path) -> bool:
-    """Reads a release as an application would: builds a ring over the wrapper's KEK with the key
-    file, then reveals every value through the configuration purpose of its key, and caches it."""
+def consume(algorithm_name: str, service: str, fixtures: dict[str, Any], directory: Path) -> bool:
+    """Reads a release as an application would: builds a ring over its key file, which the
+    native library opens under the service's KEK, then reveals every value through the configuration purpose of its key, and caches it."""
     with contextlib.ExitStack() as stack:
-        release, wrapper, ring = open_release(wrapper_name, service, directory, stack)
+        release, ring = open_release(algorithm_name, service, directory, stack)
         checks = Checker()
         for s in fixtures["secrets"]:
             value = release["values"].get(s["identifier"])
@@ -196,24 +165,10 @@ def consume(wrapper_name: str, service: str, fixtures: dict[str, Any], directory
         else:
             checks.fail(f"tampering {first['identifier']}: {error}")
 
-        path = directory / KEY_FILE
-        digest, error = attempt(lambda: unwrapped_digest(wrapper, path))
-        checks.check(error is None and digest == release["dekSha256"], f"the key file unwraps to the producer's DEK: {error}")
-
-        # A network KEK is shared by every application that may use it, so the context is what keeps
-        # one application's key files from another's.
-        if wrapper_name != NATIVE:
-            with contextlib.ExitStack() as other_stack:
-                other, error = attempt(lambda: new_wrapper(wrapper_name, service, OTHER_CONTEXT, other_stack))
-                if error is None:
-                    checks.check(attempt(lambda: unwrapped_digest(other, path))[1] is not None, "the key file is refused under another context")
-                else:
-                    checks.fail(f"creating a wrapper with another context: {error}")
-
         check_cache(checks, ProtectedCache(ring), fixtures)
         check_secret_files(checks, ring, fixtures, directory / SECRETS_DIR)
         check_pipeline(checks, ring, fixtures["pipeline"], directory)
-        return checks.finish(f"the {release['producer']} {release['wrapper']} release")
+        return checks.finish(f"the {release['producer']} {release['algorithm']} release")
 
 
 def file_plaintext(fixtures: dict[str, Any], file: dict[str, Any]) -> str:
@@ -225,7 +180,7 @@ def file_plaintext(fixtures: dict[str, Any], file: dict[str, Any]) -> str:
     return file.get("plaintext", "")
 
 
-def write_secret_files(pipeline: AesGcmPipelineDataProtector, fixtures: dict[str, Any], folder: Path) -> None:
+def write_secret_files(pipeline: PipelineDataProtector, fixtures: dict[str, Any], folder: Path) -> None:
     """Writes the release's secrets folder as a pipeline would for FilePerSecretCache: one file per
     secret, holding its value encrypted under the pipeline key for the file's own name."""
     # Never with mode 0o700 on Windows, as for the release's folder.
@@ -295,9 +250,10 @@ class InMemorySecretPipelineWriter(SecretPipelineWriter):
     text, handed to the writer as UTF-8 in a bytearray zeroed after. Names match exactly, and a store
     name is 1 or more ASCII letters, digits, '/', '_', '.' and '-'. There is no default key."""
 
-    def __init__(self, protector: PipelineDataProtector, secret_names: Sequence[str], store: dict[str, str]) -> None:
+    def __init__(self, protector: PipelineDataProtector, secret_names: Sequence[str], store: dict[str, str], *,
+                 allow_partial: bool = False) -> None:
         self._store = store
-        super().__init__(protector, secret_names, lambda name: STORE_NAME.fullmatch(name) is not None)
+        super().__init__(protector, secret_names, lambda name: STORE_NAME.fullmatch(name) is not None, allow_partial=allow_partial)
 
     def _read_secret(self, name: str, requests: Sequence[SecretRequest], values: MutableMapping[str, str]) -> None:
         text = self._store.get(name)
@@ -310,7 +266,7 @@ class InMemorySecretPipelineWriter(SecretPipelineWriter):
                 ArrayUtility.zero_memory(secret)
 
 
-def write_pipeline(pipeline: AesGcmPipelineDataProtector, fixtures: dict[str, Any], directory: Path) -> None:
+def write_pipeline(pipeline: PipelineDataProtector, fixtures: dict[str, Any], directory: Path) -> None:
     """Writes the release's pipeline folder. The writers use the release's own pipeline protector, so
     every value decrypts under the release's key ring, and they never close it."""
     store: dict[str, str] = fixtures["store"]
@@ -349,7 +305,7 @@ def write_pipeline(pipeline: AesGcmPipelineDataProtector, fixtures: dict[str, An
         if difference is not None:
             raise RuntimeError(f"pipeline: the archive piped to tar unpacked differently: {difference}")
 
-    with InMemorySecretPipelineWriter(pipeline, fixtures["missing"], store) as missing:
+    with InMemorySecretPipelineWriter(pipeline, fixtures["missing"], store, allow_partial=True) as missing:
         try:
             missing.pull_secrets()
         except KeyNotFoundError:
@@ -483,6 +439,7 @@ def untar(folder: Path, write: Callable[[IO[bytes]], object]) -> None:
         try:
             tar.stdin.close()
         finally:
+            tar.stdin = None  # or communicate would flush the closed pipe, which raises ValueError
             stdout, stderr = tar.communicate()
     if tar.returncode != 0:
         raise RuntimeError(f"tar exited {tar.returncode}: {(stdout + stderr).decode(errors='replace').strip()}")
@@ -524,24 +481,21 @@ def describe(error: BaseException | None) -> str | None:
     return None if error is None else f"{type(error).__name__}: {error}"
 
 
-def open_release(wrapper_name: str, service: str, directory: Path, stack: contextlib.ExitStack) -> tuple[dict[str, Any], KeyWrapper, KeyRing]:
-    """Reads ``directory``'s release and builds a ring over its key file with this port of the
-    release's wrapper; ``stack`` closes the ring, then the wrapper."""
+def open_release(algorithm_name: str, service: str, directory: Path, stack: contextlib.ExitStack) -> tuple[dict[str, Any], KeyRing]:
+    """Reads ``directory``'s release and builds a ring over its key file, which only the native
+    library reads; ``stack`` closes the ring."""
     release = json.loads((directory / RELEASE_FILE).read_text(encoding="utf-8"))
-    if release.get("wrapper") != wrapper_name:
-        raise ValueError(f"the release was wrapped with {release.get('wrapper')!r}, not {wrapper_name!r}")
-    wrapper = new_wrapper(wrapper_name, service, WRAP_CONTEXT, stack)
+    if release.get("algorithm") != algorithm_name:
+        raise ValueError(f"the release was encrypted with {release.get('algorithm')!r}, not {algorithm_name!r}")
     try:
         ring = (KeyRingBuilder()
                 .with_service_name(service)
-                .with_key_wrapper(wrapper)
-                .with_crypto_provider_factory(AesGcmCryptoProviderFactory())
-                .with_key_refresh_interval(60)
-                .with_key_file(release["keyVersion"], directory / KEY_FILE)
+                .with_crypto_provider_factory(NativeCryptoProviderFactory())
+                .with_key_file(release["keyVersion"], directory / KEY_FILE, ALGORITHMS[algorithm_name])
                 .build())
     except Exception as error:
         raise RuntimeError(f"building the key ring: {type(error).__name__}: {error}") from error
-    return release, wrapper, stack.enter_context(ring)
+    return release, stack.enter_context(ring)
 
 
 def check_cache(checks: Checker, protected: ProtectedCache, fixtures: dict[str, Any]) -> None:
@@ -581,12 +535,12 @@ def read_cache(protected: ProtectedReadOnlyCache, name: str) -> str:
         ArrayUtility.zero_memory(result)
 
 
-def read_store(store: str, wrapper_name: str, service: str, directory: Path) -> bool:
+def read_store(store: str, algorithm_name: str, service: str, directory: Path) -> bool:
     """Reads the secret the HKDFGUARD_TEST_* settings name for ``store`` through this port's cache over
     the release's key ring, and compares what it reads with the JSON object the settings say the
     secret holds. No value read is ever printed: a failure says only which check failed."""
     with contextlib.ExitStack() as stack:
-        release, _, ring = open_release(wrapper_name, service, directory, stack)
+        release, ring = open_release(algorithm_name, service, directory, stack)
         checks = Checker()
         if store == "awssecretsmanager":
             name, expected = secret_settings("HKDFGUARD_TEST_AWS_SECRET_NAME", "HKDFGUARD_TEST_AWS_SECRET_JSON")
@@ -641,7 +595,7 @@ def read_store(store: str, wrapper_name: str, service: str, directory: Path) -> 
             check_keys(checks, secrets, name.split("#", 1)[0], expected)
         else:
             raise ValueError(f"unknown store {store!r}")
-        return checks.finish(f"{store} through the {release['producer']} {release['wrapper']} release's ring")
+        return checks.finish(f"{store} through the {release['producer']} {release['algorithm']} release's ring")
 
 
 def check_json_secret(checks: Checker, secrets: ProtectedReadOnlyCache, name: str, expected: dict[str, Any]) -> None:
@@ -737,52 +691,6 @@ def swap_ascii_case(text: str) -> str:
     return "".join(c.swapcase() if c.isascii() else c for c in text)
 
 
-def new_wrapper(name: str, service: str, context: str, stack: contextlib.ExitStack) -> KeyWrapper:
-    """This port's wrapper named ``name``, over the KEK the HKDFGUARD_TEST_* settings name and bound to
-    ``context``; the native one is over the service's KEK on this host. ``stack`` closes it and
-    whatever client it was built over. A network wrapper reads key files only from where this account
-    is trusted to have written them, since the matrix writes and reads them as one account (see
-    key_file_trust). Each cloud SDK is imported only when its wrapper (or, in read_store, its cache)
-    is used, so a run doesn't load every SDK."""
-    if name == NATIVE:
-        return NativeHkdfKeyWrapperV1(service)
-    trust = key_file_trust()
-    if name == "awskms":
-        key = setting("HKDFGUARD_TEST_AWS_KMS_KEY_ID")
-        import botocore.session
-        from hkdfguard.keywrapping.awskms import AwsKmsKeyWrapper
-
-        client = botocore.session.get_session().create_client("kms")
-        stack.callback(client.close)
-        return AwsKmsKeyWrapper(client, key, {"purpose": context}, key_file_trust=trust)
-    if name == "azurekeyvault":
-        wrap_key = setting("HKDFGUARD_TEST_AZURE_WRAP_KEY_ID")
-        sign_key = setting("HKDFGUARD_TEST_AZURE_SIGN_KEY_ID")
-        from hkdfguard.keywrapping.azurekeyvault import AzureKeyVaultKeyWrapper
-
-        credential = azure_credential()
-        stack.callback(credential.close)
-        return stack.enter_context(AzureKeyVaultKeyWrapper(wrap_key, sign_key, credential, context, key_file_trust=trust))
-    if name == "googlekms":
-        key = setting("HKDFGUARD_TEST_GOOGLE_KMS_KEY_NAME")
-        from google.cloud import kms
-        from hkdfguard.keywrapping.googlekms import GoogleKmsKeyWrapper
-
-        client = stack.enter_context(kms.KeyManagementServiceClient())
-        return GoogleKmsKeyWrapper(client, key, context, key_file_trust=trust)
-    if name == "hashicorpvault":
-        key = setting("HKDFGUARD_TEST_VAULT_TRANSIT_KEY")
-        token = setting("HKDFGUARD_TEST_VAULT_TOKEN")
-        from hkdfguard.integration.hashicorpvault import StaticVaultTokenSource
-        from hkdfguard.keywrapping.hashicorpvault import HashiCorpVaultTransitKeyWrapper, HashiCorpVaultTransitKeyWrapperOptions
-
-        options = HashiCorpVaultTransitKeyWrapperOptions(mount_path=os.environ.get("HKDFGUARD_TEST_VAULT_TRANSIT_MOUNT") or "transit",
-                                                         ssl_context=vault_ssl_context())
-        return stack.enter_context(HashiCorpVaultTransitKeyWrapper(os.environ.get("HKDFGUARD_TEST_VAULT_ADDR") or DEFAULT_VAULT_ADDRESS, key,
-                                                                   StaticVaultTokenSource(token), context, key_file_trust=trust, options=options))
-    raise ValueError(f"unknown wrapper {name!r}")
-
-
 def azure_credential() -> Any:
     """azure-identity's default chain (az login on a developer host), without its shared token cache:
     Go's chain has none, and one unreadable cache file (an empty msal.cache.cae, say)
@@ -800,8 +708,8 @@ def vault_ssl_context() -> ssl.SSLContext | None:
 
 
 def key_file_trust() -> KeyFileTrust:
-    """Trusts this account to have written the key files it reads, as well as Administrators (or
-    root): the matrix writes and reads every key file as one account. Never trust an application's own
+    """Trusts this account to have written the secrets files it reads, as well as Administrators (or
+    root): the matrix writes and reads every file as one account. Never trust an application's own
     account outside a test or developer host."""
     if os.name != "nt":
         return KeyFileTrust(unix_user_ids=[os.geteuid()])
@@ -830,23 +738,13 @@ def reveal(ring: KeyRing, name: str, value: str) -> str:
 
 
 def tamper(value: str) -> str:
-    """Flips one bit in the last byte (the GCM tag) of a formatted value."""
+    """Flips one bit in the last byte (the authentication tag) of a formatted value."""
     match = FORMAT.match(value)
     if match is None:
         raise ValueError("not an enc::v<version>::<base64> value")
     body = bytearray(base64.b64decode(match.group(2)))
     body[-1] ^= 0x01
     return match.group(1) + base64.b64encode(body).decode("ascii")
-
-
-def unwrapped_digest(wrapper: KeyWrapper, path: Path) -> str:
-    wrapped = wrapper.read_key_file(path)
-    raw = bytearray(WrappedKeyLimits.MAX_BYTES)
-    try:
-        written = wrapper.unwrap(wrapped, raw)
-        return hashlib.sha256(raw[:written]).hexdigest()
-    finally:
-        ArrayUtility.zero_memory(raw)
 
 
 def size(text: str | None) -> int:
@@ -887,7 +785,7 @@ class Checker:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=["produce", "consume", "cache"])
-    parser.add_argument("--wrapper", default=NATIVE, help="the key wrapper: native, awskms, azurekeyvault, googlekms or hashicorpvault")
+    parser.add_argument("--algorithm", default="aesgcm256", choices=list(ALGORITHMS), help="the algorithm the release's DEK is used with")
     parser.add_argument("--store", help="the remote secret store to read (cache only)")
     parser.add_argument("--service", required=True)
     parser.add_argument("--fixtures", required=True, type=Path)
@@ -901,11 +799,11 @@ def main() -> int:
     try:
         fixtures = json.loads(args.fixtures.read_text(encoding="utf-8"))
         if args.command == "produce":
-            produce(args.wrapper, args.service, fixtures, args.dir, args.cli)
+            produce(args.algorithm, args.service, fixtures, args.dir, args.cli)
             return 0
         if args.command == "cache":
-            return 0 if read_store(args.store, args.wrapper, args.service, args.dir) else 1
-        return 0 if consume(args.wrapper, args.service, fixtures, args.dir) else 1
+            return 0 if read_store(args.store, args.algorithm, args.service, args.dir) else 1
+        return 0 if consume(args.algorithm, args.service, fixtures, args.dir) else 1
     except Exception as error:  # noqa: BLE001 - reported, then a failing exit code
         print(f"FAIL {type(error).__name__}: {error}", file=sys.stderr)
         return 1

@@ -1,7 +1,7 @@
 // The .NET driver for the HkdfGuard interop matrix: it produces a release (pipeline encryption plus a
-// key file wrapped by one key wrapper, and the secrets pipeline writer's files, JSON and tar archive),
-// consumes any driver's release with its own port of the same wrapper and caches, and reads a remote
-// secret store through its cache over that release's key ring. It is the reference the other drivers
+// key file the native tool wraps, and the secrets pipeline writer's files, JSON and tar archive),
+// consumes any driver's release with its own port's key ring and caches, and reads a remote secret
+// store through its cache over that release's key ring. It is the reference the other drivers
 // are ported from. See the repository README for the contract every driver follows.
 
 using System.Diagnostics;
@@ -11,23 +11,24 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using HkdfGuard.Abstractions;
 using HkdfGuard.Cache;
-using HkdfGuard.CryptoProvider.AesGcm256;
+using HkdfGuard.CryptoProvider.Managed;
 using HkdfGuard.DataEncryptionKey;
 using HkdfGuard.DataEncryptionKey.FormatProvider;
 using HkdfGuard.Interop;
+using HkdfGuard.Native;
 using HkdfGuard.SecureFile;
 
 var command = args.Length > 0 ? args[0] : null;
-var wrapperName = Option("--wrapper") ?? Driver.Native;
+var algorithm = Option("--algorithm") ?? "aesgcm256";
 var store = Option("--store");
 var cli = Option("--cli");
-if (command is not ("produce" or "consume" or "cache") || Option("--service") is not { } service
+if (command is not ("produce" or "consume" or "cache") || !Driver.Algorithms.ContainsKey(algorithm) || Option("--service") is not { } service
     || Option("--fixtures") is not { } fixturesPath || Option("--dir") is not { } dir
     || (command == "produce" && cli is null) || (command == "cache" && store is null))
 {
-    Console.Error.WriteLine("usage: HkdfGuard.Interop produce [--wrapper W] --service S --fixtures F --dir D --cli PATH");
-    Console.Error.WriteLine("       HkdfGuard.Interop consume [--wrapper W] --service S --fixtures F --dir D");
-    Console.Error.WriteLine("       HkdfGuard.Interop cache --store C [--wrapper W] --service S --fixtures F --dir D");
+    Console.Error.WriteLine("usage: HkdfGuard.Interop produce [--algorithm A] --service S --fixtures F --dir D --cli PATH");
+    Console.Error.WriteLine("       HkdfGuard.Interop consume [--algorithm A] --service S --fixtures F --dir D");
+    Console.Error.WriteLine("       HkdfGuard.Interop cache --store C [--algorithm A] --service S --fixtures F --dir D");
     return 2;
 }
 
@@ -36,9 +37,9 @@ try
     var fixtures = JsonSerializer.Deserialize<Fixtures>(File.ReadAllText(fixturesPath), Driver.Json)!;
     return command switch
     {
-        "produce" => await Driver.Produce(wrapperName, service, fixtures, dir, cli!),
-        "consume" => await Driver.Consume(wrapperName, service, fixtures, dir),
-        _ => await Driver.ReadStore(store!, wrapperName, service, dir),
+        "produce" => await Driver.Produce(algorithm, service, fixtures, dir, cli!),
+        "consume" => await Driver.Consume(algorithm, service, fixtures, dir),
+        _ => await Driver.ReadStore(store!, algorithm, service, dir),
     } ? 0 : 1;
 }
 catch (Exception e)
@@ -60,53 +61,37 @@ namespace HkdfGuard.Interop
         private const string ReleaseFile = "release.json";
         private const string KeyFile = "dek.wrapped";
         private const string SecretsDir = "secrets";
-        private const int KeySize = 32;
+
+        // The algorithms a release's DEK may be used with, by the names the native tool gives them.
+        public static readonly IReadOnlyDictionary<string, AeadAlgorithm> Algorithms = new Dictionary<string, AeadAlgorithm>
+        {
+            ["aesgcm256"] = AeadAlgorithm.Aes256Gcm,
+            ["chachapoly"] = AeadAlgorithm.ChaCha20Poly1305,
+        };
 
         public static readonly JsonSerializerOptions Json = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase, WriteIndented = true };
 
         // Does what a release pipeline does: encrypts every fixture under a fresh pipeline key, writes
-        // the values, and wraps the key into the key file - by handing it to the native tool on
-        // standard input, or through a network key wrapper in this process.
-        public static async Task<bool> Produce(string wrapperName, string service, Fixtures fixtures, string dir, string cli)
+        // the values, and wraps the key into the key file by handing it to the native tool on
+        // standard input.
+        public static async Task<bool> Produce(string algorithm, string service, Fixtures fixtures, string dir, string cli)
         {
-            using var pipeline = new AesGcmPipelineDataProtector(new DefaultFormatProvider(), fixtures.KeyVersion);
+            using var pipeline = new PipelineDataProtector(new DefaultFormatProvider(), fixtures.KeyVersion, Algorithms[algorithm]);
             var values = new Dictionary<string, string>(fixtures.Secrets.Length);
             foreach (var s in fixtures.Secrets)
             {
                 values[s.Identifier] = pipeline.Encrypt(s.Plaintext, s.Identifier);
             }
 
-            var dek = GC.AllocateArray<byte>(KeySize, pinned: true);
-            try
-            {
-                await ReadDekThroughWriteDek(pipeline, dek);
-                // Test only: a hash of the DEK, so every consumer can prove it unwrapped this same key.
-                // Never record anything derived from a DEK beside its key file in a real pipeline.
-                var digest = Convert.ToHexStringLower(SHA256.HashData(dek));
+            await CheckWriteDek(pipeline);
 
-                Directory.CreateDirectory(dir);
-                await WriteSecretFiles(pipeline, fixtures, Path.Combine(dir, SecretsDir));
-                await WritePipeline(pipeline, fixtures.Pipeline, dir);
-                var path = Path.Combine(dir, KeyFile);
-                if (wrapperName == Native)
-                {
-                    await WrapNatively(cli, path, service, pipeline);
-                }
-                else
-                {
-                    using var wrapper = await NewWrapper(wrapperName, service, WrapContext);
-                    var wrapped = new byte[WrappedKeyLimits.MaxBytes];
-                    var written = await wrapper.KeyWrapper.WrapAsync(dek, wrapped);
-                    await File.WriteAllBytesAsync(path, wrapped.AsMemory(0, written));
-                }
+            Directory.CreateDirectory(dir);
+            await WriteSecretFiles(pipeline, fixtures, Path.Combine(dir, SecretsDir));
+            await WritePipeline(pipeline, fixtures.Pipeline, dir);
+            await WrapNatively(cli, Path.Combine(dir, KeyFile), service, pipeline);
 
-                var release = new Release("dotnet", wrapperName, service, fixtures.KeyVersion, digest, values);
-                await File.WriteAllTextAsync(Path.Combine(dir, ReleaseFile), JsonSerializer.Serialize(release, Json));
-            }
-            finally
-            {
-                CryptographicOperations.ZeroMemory(dek);
-            }
+            var release = new Release("dotnet", algorithm, service, fixtures.KeyVersion, values);
+            await File.WriteAllTextAsync(Path.Combine(dir, ReleaseFile), JsonSerializer.Serialize(release, Json));
             Console.WriteLine($"OK produced {values.Count} secrets and {fixtures.Pipeline.Secrets.Length} pipeline secrets in {dir}");
             return true;
         }
@@ -114,7 +99,7 @@ namespace HkdfGuard.Interop
         // Writes the pipeline key with WriteDekAsync straight into the standard input of
         // `hkdfguard wrap --dek-stdin`: never an argument or an environment variable, and never a
         // copy here. Closing its input is what tells the tool the key is complete.
-        private static async Task WrapNatively(string cli, string path, string service, AesGcmPipelineDataProtector pipeline)
+        private static async Task WrapNatively(string cli, string path, string service, PipelineDataProtector pipeline)
         {
             var start = new ProcessStartInfo(cli)
             {
@@ -146,12 +131,11 @@ namespace HkdfGuard.Interop
             }
         }
 
-        // Reads a release as an application would: builds a ring over the wrapper's KEK with the key
-        // file, then reveals every value through the configuration purpose of its key, and caches it.
-        public static async Task<bool> Consume(string wrapperName, string service, Fixtures fixtures, string dir)
+        // Reads a release as an application would: builds a ring over its key file, which the
+        // native library opens under the service's KEK, then reveals every value through the configuration purpose of its key, and caches it.
+        public static async Task<bool> Consume(string algorithm, string service, Fixtures fixtures, string dir)
         {
-            var (release, wrapper, ring) = await OpenRelease(wrapperName, service, dir);
-            using var ownedWrapper = wrapper;
+            var (release, ring) = await OpenRelease(algorithm, service, dir);
             await using var ownedRing = ring;
 
             var checks = new Checker();
@@ -189,43 +173,16 @@ namespace HkdfGuard.Interop
                 checks.Fail($"tampering {first.Identifier}: {tamperError}");
             }
 
-            var path = Path.Combine(dir, KeyFile);
-            var (digest, unwrapError) = await AttemptAsync(() => UnwrappedDigest(wrapper.KeyWrapper, path));
-            checks.Check(unwrapError is null && digest == release.DekSha256, $"the key file unwraps to the producer's DEK: {unwrapError ?? "digest differs"}");
-
-            // A network KEK is shared by every application that may use it, so the context is what
-            // keeps one application's key files from another's.
-            if (wrapperName != Native)
-            {
-                OwnedWrapper? other = null;
-                try
-                {
-                    other = await NewWrapper(wrapperName, service, OtherContext);
-                }
-                catch (Exception e)
-                {
-                    checks.Fail($"creating a wrapper with another context: {Describe(e)}");
-                }
-                if (other is not null)
-                {
-                    using (other)
-                    {
-                        checks.Check((await AttemptAsync(() => UnwrappedDigest(other.KeyWrapper, path))).Error is not null,
-                            "the key file is refused under another context");
-                    }
-                }
-            }
-
             await CheckCache(checks, new ProtectedCache(ring), fixtures);
             await CheckSecretFiles(checks, ring, fixtures, Path.Combine(dir, SecretsDir));
             await CheckPipeline(checks, ring, fixtures.Pipeline, dir);
-            return checks.Finish($"the {release.Producer} {release.Wrapper} release");
+            return checks.Finish($"the {release.Producer} {release.Algorithm} release");
         }
 
         // Writes the release's secrets folder as a pipeline would for FilePerSecretCache: one file per
         // secret, holding its value encrypted under the pipeline key for the file's own name. The
         // folder gets no owner-only ACL on Windows; its parent's inherited one applies.
-        private static async Task WriteSecretFiles(AesGcmPipelineDataProtector pipeline, Fixtures fixtures, string folder)
+        private static async Task WriteSecretFiles(PipelineDataProtector pipeline, Fixtures fixtures, string folder)
         {
             Directory.CreateDirectory(folder);
             var written = new Dictionary<string, byte[]>(fixtures.Files.Length);
@@ -277,7 +234,7 @@ namespace HkdfGuard.Interop
                         checks.Check(error is null && got == "", $"files: {file.Name} is missing: got {Bytes(got)} bytes, {Describe(error)}");
                         break;
                     case "refused":
-                        // The specific authentication failure: AES-GCM's tag mismatch, not just any error.
+                        // The specific authentication failure: a tag mismatch, not just any error.
                         checks.Check(error is AuthenticationTagMismatchException, $"files: {file.Name} fails authentication: {Describe(error)}");
                         break;
                     default:
@@ -304,32 +261,20 @@ namespace HkdfGuard.Interop
             }
         }
 
-        // Reads dir's release and builds a ring over its key file with this port of the release's
-        // wrapper. The caller disposes the ring, then the wrapper.
-        private static async Task<(Release Release, OwnedWrapper Wrapper, KeyRing Ring)> OpenRelease(string wrapperName, string service, string dir)
+        // Reads dir's release and builds a ring over its key file, which only the native library reads.
+        private static async Task<(Release Release, KeyRing Ring)> OpenRelease(string algorithm, string service, string dir)
         {
             var release = JsonSerializer.Deserialize<Release>(await File.ReadAllTextAsync(Path.Combine(dir, ReleaseFile)), Json)!;
-            if (release.Wrapper != wrapperName)
+            if (release.Algorithm != algorithm)
             {
-                throw new InvalidOperationException($"the release was wrapped with \"{release.Wrapper}\", not \"{wrapperName}\"");
+                throw new InvalidOperationException($"the release was encrypted with \"{release.Algorithm}\", not \"{algorithm}\"");
             }
-            var wrapper = await NewWrapper(wrapperName, service, WrapContext);
-            try
-            {
-                var ring = await new KeyRingBuilder()
-                    .WithServiceName(service)
-                    .WithKeyRefreshInterval(60)
-                    .WithKeyWrapper(wrapper.KeyWrapper)
-                    .WithCryptoProviderFactory(new AesGcmCryptoProviderFactory())
-                    .WithKeyFile(version: release.KeyVersion, pathToFile: Path.Combine(dir, KeyFile))
-                    .BuildAsync();
-                return (release, wrapper, ring);
-            }
-            catch
-            {
-                wrapper.Dispose();
-                throw;
-            }
+            var ring = await new KeyRingBuilder()
+                .WithServiceName(service)
+                .WithCryptoProviderFactory(new NativeCryptoProviderFactory())
+                .WithKeyFile(release.KeyVersion, Path.Combine(dir, KeyFile), Algorithms[algorithm])
+                .BuildAsync();
+            return (release, ring);
         }
 
         // Stores every fixture in a protected cache over the release's ring and reads it back: names
@@ -421,7 +366,7 @@ namespace HkdfGuard.Interop
             }
         }
 
-        // Flips one bit in the last byte (the GCM tag) of a formatted value.
+        // Flips one bit in the last byte (the authentication tag) of a formatted value.
         private static string Tamper(string value)
         {
             var match = Regex.Match(value, @"^(enc::v\d+::)(.+)$", RegexOptions.Singleline);
@@ -432,21 +377,6 @@ namespace HkdfGuard.Interop
             var body = Convert.FromBase64String(match.Groups[2].Value);
             body[^1] ^= 0x01;
             return match.Groups[1].Value + Convert.ToBase64String(body);
-        }
-
-        private static async Task<string> UnwrappedDigest(IKeyWrapper wrapper, string path)
-        {
-            var wrapped = await wrapper.ReadKeyFileAsync(path);
-            var raw = GC.AllocateArray<byte>(KeySize, pinned: true);
-            try
-            {
-                var written = await wrapper.UnwrapAsync(wrapped, raw);
-                return Convert.ToHexStringLower(SHA256.HashData(raw.AsSpan(0, written)));
-            }
-            finally
-            {
-                CryptographicOperations.ZeroMemory(raw);
-            }
         }
 
         private static (string? Got, string? Error) Attempt(Func<string> body)
@@ -506,10 +436,9 @@ namespace HkdfGuard.Interop
 
     internal sealed record Release(
         string Producer,
-        string Wrapper,
+        string Algorithm,
         string Service,
         int KeyVersion,
-        string DekSha256,
         Dictionary<string, string> Values);
 
     internal sealed class Checker

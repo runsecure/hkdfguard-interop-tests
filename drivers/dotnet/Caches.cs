@@ -22,10 +22,9 @@ internal static partial class Driver
     // Reads the secret the HKDFGUARD_TEST_* settings name for store through this port's cache over
     // the release's key ring, and compares what it reads with the JSON object the settings say the
     // secret holds. No value read is ever printed: a failure says only which check failed.
-    public static async Task<bool> ReadStore(string store, string wrapperName, string service, string dir)
+    public static async Task<bool> ReadStore(string store, string algorithm, string service, string dir)
     {
-        var (release, wrapper, ring) = await OpenRelease(wrapperName, service, dir);
-        using var ownedWrapper = wrapper;
+        var (release, ring) = await OpenRelease(algorithm, service, dir);
         await using var ownedRing = ring;
 
         var checks = new Checker();
@@ -88,7 +87,7 @@ internal static partial class Driver
             default:
                 throw new ArgumentException($"unknown store \"{store}\"");
         }
-        return checks.Finish($"{store} through the {release.Producer} {release.Wrapper} release's ring");
+        return checks.Finish($"{store} through the {release.Producer} {release.Algorithm} release's ring");
     }
 
     // Checks a secret holding a JSON object: read whole, it holds the expected members, and each

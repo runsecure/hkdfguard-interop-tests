@@ -9,7 +9,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/subtle"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,7 +23,7 @@ import (
 	"github.com/runsecure/hkdfguard-go"
 	"github.com/runsecure/hkdfguard-go/cache/filepersecret"
 	"github.com/runsecure/hkdfguard-go/cache/jsonsecretsfile"
-	"github.com/runsecure/hkdfguard-go/cryptoprovider/aesgcm256"
+	"github.com/runsecure/hkdfguard-go/cryptoprovider/managed"
 	"github.com/runsecure/hkdfguard-go/dek"
 	"github.com/runsecure/hkdfguard-go/pipeline"
 	"github.com/runsecure/hkdfguard-go/securefile"
@@ -91,7 +90,7 @@ func (m memoryStore) ReadSecret(ctx context.Context, name string, secret *pipeli
 
 // writePipeline writes the release's pipeline folder. The writers use the release's own pipeline
 // protector, so every value decrypts under the release's key ring, and they never close it.
-func writePipeline(protector *aesgcm256.PipelineDataProtector, f pipelineFixtures, dir string) error {
+func writePipeline(protector *managed.PipelineDataProtector, f pipelineFixtures, dir string) error {
 	store := memoryStore(f.Store)
 	for _, s := range f.Secrets {
 		if pipeline.FileName(s.Name) != s.FileName {
@@ -118,7 +117,7 @@ func writePipeline(protector *aesgcm256.PipelineDataProtector, f pipelineFixture
 		return err
 	}
 
-	missing, err := pipeline.New(protector, f.Missing, store, pipeline.Options{})
+	missing, err := pipeline.New(protector, f.Missing, store, pipeline.Options{AllowPartial: true})
 	if err != nil {
 		return fmt.Errorf("pipeline: the writer over the missing names: %w", err)
 	}
@@ -137,7 +136,7 @@ func writePipeline(protector *aesgcm256.PipelineDataProtector, f pipelineFixture
 }
 
 // writeMainPipeline pulls the fixtures' secrets and writes them in every layout the writer has.
-func writeMainPipeline(protector *aesgcm256.PipelineDataProtector, f pipelineFixtures, store memoryStore, folder string) error {
+func writeMainPipeline(protector *managed.PipelineDataProtector, f pipelineFixtures, store memoryStore, folder string) error {
 	names := make([]string, len(f.Secrets))
 	for i, s := range f.Secrets {
 		names[i] = s.Name
@@ -216,11 +215,9 @@ func (f *fixedWriter) Write(b []byte) (int, error) {
 	return len(b), nil
 }
 
-// readDEKThroughWriteDEK writes the pipeline key through WriteDEK, as the wrap tool's --dek-stdin
-// reads it, into memory, and decodes it into raw: so every wrapper's key file comes from those
-// bytes, and every consumer's DEK check proves them. Checks they are exactly the key's 44 base64
-// characters as ASCII, without a line ending.
-func readDEKThroughWriteDEK(protector *aesgcm256.PipelineDataProtector, raw []byte) error {
+// checkWriteDEK writes the pipeline key through WriteDEK, as the wrap tool's --dek-stdin reads it, into
+// memory, and checks it is exactly the key's 44 base64 characters as ASCII, without a line ending.
+func checkWriteDEK(protector *managed.PipelineDataProtector) error {
 	ascii := make([]byte, keyBase64Length+2)
 	defer hkdfguard.Wipe(ascii)
 	w := &fixedWriter{buffer: ascii}
@@ -230,16 +227,13 @@ func readDEKThroughWriteDEK(protector *aesgcm256.PipelineDataProtector, raw []by
 	if w.n != keyBase64Length || subtle.ConstantTimeCompare(ascii[:w.n], protector.KeyBase64()) != 1 {
 		return fmt.Errorf("WriteDEK wrote %d bytes, not the key's %d base64 characters", w.n, keyBase64Length)
 	}
-	if n, err := base64.StdEncoding.Decode(raw, ascii[:w.n]); err != nil || n != aesgcm256.KeySize {
-		return errors.New("the pipeline key isn't 32 bytes")
-	}
 	return nil
 }
 
 // wrapNatively has WriteDEK write the pipeline key straight into the standard input of
 // `hkdfguard wrap --dek-stdin`: never an argument or an environment variable, and never a copy here.
 // Closing its input is what tells the tool the key is complete.
-func wrapNatively(cli, path, service string, protector *aesgcm256.PipelineDataProtector) error {
+func wrapNatively(cli, path, service string, protector *managed.PipelineDataProtector) error {
 	wrap := exec.Command(cli, "wrap", "-kf", path, "-sn", service, "--dek-stdin")
 	if output, err := runWithStdin(wrap, func(w io.Writer) error { return protector.WriteDEK(ctx, w) }); err != nil {
 		return fmt.Errorf("hkdfguard wrap: %w: %s", err, output)

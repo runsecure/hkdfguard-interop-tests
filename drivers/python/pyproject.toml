@@ -7,14 +7,10 @@ version = "0"
 requires-python = ">=3.12"
 dependencies = [
     "hkdfguard-abstractions",
-    "hkdfguard-cryptoprovider-aesgcm256",
-    "hkdfguard-keywrapping-v1",
+    "hkdfguard-cryptoprovider-managed",
+    "hkdfguard-native",
     "hkdfguard-dataencryptionkey",
     "hkdfguard-securefile",
-    "hkdfguard-keywrapping-awskms",
-    "hkdfguard-keywrapping-azurekeyvault",
-    "hkdfguard-keywrapping-googlekms",
-    "hkdfguard-keywrapping-hashicorpvault",
     "hkdfguard-integration-hashicorpvault",
     "hkdfguard-cache",
     "hkdfguard-cache-awssecretsmanager",
@@ -33,14 +29,11 @@ package = false
 [tool.uv.sources]
 hkdfguard-diagnostics = { path = "../../../hkdfguard-python/packages/hkdfguard-diagnostics", editable = true }
 hkdfguard-abstractions = { path = "../../../hkdfguard-python/packages/hkdfguard-abstractions", editable = true }
-hkdfguard-cryptoprovider-aesgcm256 = { path = "../../../hkdfguard-python/packages/hkdfguard-cryptoprovider-aesgcm256", editable = true }
-hkdfguard-keywrapping-v1 = { path = "../../../hkdfguard-python/packages/hkdfguard-keywrapping-v1", editable = true }
+hkdfguard-cryptoprovider-managed = { path = "../../../hkdfguard-python/packages/hkdfguard-cryptoprovider-managed", editable = true }
+hkdfguard-native = { path = "../../../hkdfguard-python/packages/hkdfguard-native", editable = true }
+hkdfguard-native-interop = { path = "../../../hkdfguard-python/packages/hkdfguard-native-interop", editable = true }
 hkdfguard-dataencryptionkey = { path = "../../../hkdfguard-python/packages/hkdfguard-dataencryptionkey", editable = true }
 hkdfguard-securefile = { path = "../../../hkdfguard-python/packages/hkdfguard-securefile", editable = true }
-hkdfguard-keywrapping-awskms = { path = "../../../hkdfguard-python/packages/hkdfguard-keywrapping-awskms", editable = true }
-hkdfguard-keywrapping-azurekeyvault = { path = "../../../hkdfguard-python/packages/hkdfguard-keywrapping-azurekeyvault", editable = true }
-hkdfguard-keywrapping-googlekms = { path = "../../../hkdfguard-python/packages/hkdfguard-keywrapping-googlekms", editable = true }
-hkdfguard-keywrapping-hashicorpvault = { path = "../../../hkdfguard-python/packages/hkdfguard-keywrapping-hashicorpvault", editable = true }
 hkdfguard-integration-hashicorpvault = { path = "../../../hkdfguard-python/packages/hkdfguard-integration-hashicorpvault", editable = true }
 hkdfguard-cache = { path = "../../../hkdfguard-python/packages/hkdfguard-cache", editable = true }
 hkdfguard-cache-awssecretsmanager = { path = "../../../hkdfguard-python/packages/hkdfguard-cache-awssecretsmanager", editable = true }

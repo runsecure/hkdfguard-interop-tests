@@ -25,14 +25,10 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\..\hkdfguard-dotnet\src\HkdfGuard.Abstractions\HkdfGuard.Abstractions.csproj" />
-    <ProjectReference Include="..\..\..\hkdfguard-dotnet\src\HkdfGuard.CryptoProvider.AesGcm256\HkdfGuard.CryptoProvider.AesGcm256.csproj" />
+    <ProjectReference Include="..\..\..\hkdfguard-dotnet\src\HkdfGuard.CryptoProvider.Managed\HkdfGuard.CryptoProvider.Managed.csproj" />
     <ProjectReference Include="..\..\..\hkdfguard-dotnet\src\HkdfGuard.DataEncryptionKey\HkdfGuard.DataEncryptionKey.csproj" />
     <ProjectReference Include="..\..\..\hkdfguard-dotnet\src\HkdfGuard.SecureFile\HkdfGuard.SecureFile.csproj" />
-    <ProjectReference Include="..\..\..\hkdfguard-dotnet\src\HkdfGuard.KeyWrapping.V1\HkdfGuard.KeyWrapping.V1.csproj" />
-    <ProjectReference Include="..\..\..\hkdfguard-dotnet\src\HkdfGuard.KeyWrapping.AwsKms\HkdfGuard.KeyWrapping.AwsKms.csproj" />
-    <ProjectReference Include="..\..\..\hkdfguard-dotnet\src\HkdfGuard.KeyWrapping.AzureKeyVault\HkdfGuard.KeyWrapping.AzureKeyVault.csproj" />
-    <ProjectReference Include="..\..\..\hkdfguard-dotnet\src\HkdfGuard.KeyWrapping.GoogleKms\HkdfGuard.KeyWrapping.GoogleKms.csproj" />
-    <ProjectReference Include="..\..\..\hkdfguard-dotnet\src\HkdfGuard.KeyWrapping.HashiCorpVault\HkdfGuard.KeyWrapping.HashiCorpVault.csproj" />
+    <ProjectReference Include="..\..\..\hkdfguard-dotnet\src\HkdfGuard.Native\HkdfGuard.Native.csproj" />
     <ProjectReference Include="..\..\..\hkdfguard-dotnet\src\HkdfGuard.Cache\HkdfGuard.Cache.csproj" />
     <ProjectReference Include="..\..\..\hkdfguard-dotnet\src\HkdfGuard.Cache.JsonSecretsFile\HkdfGuard.Cache.JsonSecretsFile.csproj" />
     <ProjectReference Include="..\..\..\hkdfguard-dotnet\src\HkdfGuard.Cache.AwsSecretsManager\HkdfGuard.Cache.AwsSecretsManager.csproj" />
@@ -43,7 +39,7 @@
   </ItemGroup>
 
   <ItemGroup>
-    <!-- DefaultAzureCredential, for the Azure Key Vault wrapper and cache (az login). The port's
+    <!-- DefaultAzureCredential, for the Azure Key Vault cache (az login). The port's
          libraries take any TokenCredential and don't depend on it themselves. -->
     <PackageReference Include="Azure.Identity" Version="1.21.0" />
   </ItemGroup>

@@ -25,7 +25,6 @@ import software.amazon.awssdk.services.secretsmanager.SecretsManagerAsyncClient;
 final class Caches {
     /** A key no test secret holds. */
     private static final String MISSING_KEY = "hkdfguard-interop-missing";
-    private static final String DEFAULT_VAULT_ADDRESS = "https://127.0.0.1:8200";
     private static final Pattern INTEGER = Pattern.compile("^-?[0-9]{1,15}$");
 
     private Caches() {}
@@ -43,23 +42,23 @@ final class Caches {
      * release's key ring, and compares what it reads with the JSON object the settings say the secret
      * holds. No value read is ever printed: a failure says only which check failed.
      */
-    static boolean readStore(String store, String wrapperName, String service, Path dir) throws Exception {
-        try (var open = Main.openRelease(wrapperName, service, dir)) {
+    static boolean readStore(String store, String algorithm, String service, Path dir) throws Exception {
+        try (var open = Main.openRelease(algorithm, service, dir)) {
             var ring = open.ring();
             var checks = new Checker();
             switch (store) {
                 case "awssecretsmanager" -> {
-                    var name = Wrappers.setting("HKDFGUARD_TEST_AWS_SECRET_NAME");
+                    var name = Settings.setting("HKDFGUARD_TEST_AWS_SECRET_NAME");
                     var expected = expected("HKDFGUARD_TEST_AWS_SECRET_JSON");
                     try (var client = SecretsManagerAsyncClient.builder()
                             .httpClientBuilder(NettyNioAsyncHttpClient.builder())
-                            .credentialsProvider(Wrappers.awsCredentials())
+                            .credentialsProvider(Settings.awsCredentials())
                             .build()) {
                         checkJsonSecret(checks, new AwsSecretsManagerSecretCacheImpl(client, ring, null), name, expected);
                     }
                 }
                 case "azurekeyvault" -> {
-                    var id = Wrappers.setting("HKDFGUARD_TEST_AZURE_SECRET_ID");
+                    var id = Settings.setting("HKDFGUARD_TEST_AZURE_SECRET_ID");
                     var expected = expected("HKDFGUARD_TEST_AZURE_SECRET_JSON");
                     var secret = azureSecretId(id);
                     var secrets = new AzureKeyVaultSecretCacheImpl(new SecretClientBuilder()
@@ -83,7 +82,7 @@ final class Caches {
                     }
                 }
                 case "googlesecretmanager" -> {
-                    var resource = Wrappers.setting("HKDFGUARD_TEST_GOOGLE_SECRET_NAME");
+                    var resource = Settings.setting("HKDFGUARD_TEST_GOOGLE_SECRET_NAME");
                     var expected = expected("HKDFGUARD_TEST_GOOGLE_SECRET_JSON");
                     var parts = resource.split("/", -1);
                     if (parts.length != 4 || !parts[0].equals("projects") || !parts[2].equals("secrets")) {
@@ -94,13 +93,13 @@ final class Caches {
                     }
                 }
                 case "hashicorpvault" -> {
-                    var name = Wrappers.setting("HKDFGUARD_TEST_VAULT_SECRET_NAME");
+                    var name = Settings.setting("HKDFGUARD_TEST_VAULT_SECRET_NAME");
                     var expected = expected("HKDFGUARD_TEST_VAULT_SECRET_JSON");
                     var protector = ring.createProtector(HashiCorpVaultSecretCacheImpl.TOKEN_PURPOSE);
-                    var token = StaticVaultToken.protect(protector, Wrappers.setting("HKDFGUARD_TEST_VAULT_TOKEN"));
+                    var token = StaticVaultToken.protect(protector, Settings.setting("HKDFGUARD_TEST_VAULT_TOKEN"));
                     // The cache refuses a client that follows redirects: one could send the token elsewhere.
-                    try (var http = Wrappers.vaultHttpClient();
-                            var secrets = new HashiCorpVaultSecretCacheImpl(Wrappers.vaultAddress(DEFAULT_VAULT_ADDRESS), token, protector, ring,
+                    try (var http = Settings.vaultHttpClient();
+                            var secrets = new HashiCorpVaultSecretCacheImpl(Settings.vaultAddress(), token, protector, ring,
                                     HashiCorpVaultSecretCacheOptions.builder().httpClient(http).build(), null)) {
                         var cut = name.indexOf('#');
                         checkKeys(checks, secrets, cut < 0 ? name : name.substring(0, cut), expected);
@@ -109,7 +108,7 @@ final class Caches {
                 default -> throw new IllegalArgumentException("unknown store \"" + store + "\"");
             }
             var release = open.release();
-            return checks.finish(store + " through the " + release.producer() + " " + release.wrapper() + " release's ring");
+            return checks.finish(store + " through the " + release.producer() + " " + release.algorithm() + " release's ring");
         }
     }
 
@@ -197,7 +196,7 @@ final class Caches {
     }
 
     private static TreeMap<String, Member> expected(String variable) {
-        var members = members(Wrappers.setting(variable));
+        var members = members(Settings.setting(variable));
         if (members == null) {
             throw new IllegalStateException(variable + " isn't a JSON object");
         }

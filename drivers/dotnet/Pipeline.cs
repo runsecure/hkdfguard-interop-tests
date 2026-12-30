@@ -1,5 +1,3 @@
-using System.Buffers;
-using System.Buffers.Text;
 using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
@@ -90,7 +88,7 @@ internal static partial class Driver
             }
         }
 
-        using (var missing = new InMemorySecretPipelineWriter(pipeline, fixtures.Missing, fixtures.Store))
+        using (var missing = new InMemorySecretPipelineWriter(pipeline, fixtures.Missing, fixtures.Store) { AllowPartial = true })
         {
             try
             {
@@ -109,10 +107,9 @@ internal static partial class Driver
     }
 
     // Writes the pipeline key through WriteDekAsync, as the wrap tool's --dek-stdin reads it, into
-    // pinned memory, and decodes it into dek: so every wrapper's key file comes from those bytes,
-    // and every consumer's DEK check proves them. Checks they are exactly the key's 44 base64
-    // characters as ASCII, without a line ending.
-    private static async Task ReadDekThroughWriteDek(IPipelineDataProtector pipeline, byte[] dek)
+    // pinned memory, and checks it is exactly the key's 44 base64 characters as ASCII, without a line
+    // ending.
+    private static async Task CheckWriteDek(IPipelineDataProtector pipeline)
     {
         var ascii = GC.AllocateArray<byte>(KeyBase64Length + 2, pinned: true);
         try
@@ -132,10 +129,6 @@ internal static partial class Driver
             if (written != KeyBase64Length || !same)
             {
                 throw new InvalidOperationException($"WriteDekAsync wrote {written} bytes, not the key's {KeyBase64Length} base64 characters");
-            }
-            if (Base64.DecodeFromUtf8(ascii.AsSpan(0, written), dek, out _, out var length) != OperationStatus.Done || length != KeySize)
-            {
-                throw new InvalidOperationException("The pipeline key isn't 32 bytes.");
             }
         }
         finally
