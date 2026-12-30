@@ -2,15 +2,18 @@
 # and each read every release; each also reads every configured remote secret store through its cache.
 # Key files are wrapped under a KEK on the runner itself, so the whole matrix runs
 # in one job on one host with the HkdfGuard native package installed and the test service provisioned.
-# GitHub's hosted runners have neither; this needs a self-hosted runner labelled hkdfguard-interop (see
-# the README). Add a schedule once one is registered.
+# GitHub's hosted runners have neither; this needs a self-hosted runner labelled hkdfguard-interop for
+# each platform tested (see the README). Add a schedule once they are registered.
+#
+# A pipeline runs on Linux whatever its hosts run, so the seal job makes the Linux pipeline's releases on
+# a hosted Linux runner, sealed to the chosen platform's runner, and the matrix job imports them there.
 #
 # The remote caches run only when their HKDFGUARD_TEST_* repository variables are set
 # (secret identifiers, not credentials); otherwise the matrix prints a skip line for each. The
 # runner signs in to each cloud through its own SDK chain (an instance role, az login, application
 # default credentials), never through a secret stored here.
 #
-# This job builds and runs code from five other repositories at a caller-chosen ref, on a host that
+# This job builds and runs code from six other repositories at a caller-chosen ref, on a host that
 # holds a KEK. So the workflow treats that code as untrusted:
 # - the ref must be a branch or tag name, never a pull-request ref (refs/pull/N/head is where a fork's
 #   PR lands, and dispatching it would run the fork's build scripts here);
@@ -27,17 +30,101 @@ on:
       ref:
         description: Branch or tag of every hkdfguard-* port to test (never a pull-request ref)
         default: develop
+      platform:
+        description: The platform whose native library to test
+        type: choice
+        options: [linux, macos, windows]
+        default: linux
 
 permissions:
   contents: read
 
 concurrency:
-  group: interop-${{ github.ref }}
+  group: interop-${{ github.ref }}-${{ inputs.platform }}
   cancel-in-progress: true
 
+env:
+  # Each runner's delivery key (base64 of what `hkdfguard delivery-key show` writes) and its
+  # fingerprint. Both are public.
+  HOST_KEY: ${{ vars[format('HKDFGUARD_DELIVERY_KEY_{0}', inputs.platform)] }}
+  HOST_FINGERPRINT: ${{ vars[format('HKDFGUARD_DELIVERY_FINGERPRINT_{0}', inputs.platform)] }}
+
 jobs:
+  seal:
+    runs-on: ubuntu-latest
+    environment: hkdfguard-interop
+    timeout-minutes: 30
+    outputs:
+      sealed: ${{ steps.seal.outputs.sealed }}
+    steps:
+      # The input is read through an environment variable, never interpolated into the script, so
+      # its value can't change what the shell runs.
+      - name: Check the ref is a branch or tag name
+        shell: bash
+        env:
+          REF: ${{ inputs.ref }}
+        run: |
+          if [[ "$REF" == pull/* || "$REF" == */pull/* ]]; then
+            echo "::error::'$REF' is a pull-request ref; the matrix runs only branches and tags." >&2
+            exit 1
+          fi
+          # A commit SHA is refused too: a fork's pull-request commits are fetchable from the base
+          # repository by SHA, which would get around the rule above.
+          if [[ "$REF" =~ ^[0-9a-fA-F]{7,64}$ ]]; then
+            echo "::error::'$REF' is a commit SHA; name a branch or tag." >&2
+            exit 1
+          fi
+          if [[ ! "$REF" =~ ^(refs/(heads|tags)/)?[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$ || "$REF" == *..* ]]; then
+            echo "::error::'$REF' is not a branch or tag name." >&2
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: hkdfguard-interop-tests
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: runsecure/hkdfguard-native-linux
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.HKDFGUARD_PORTS_TOKEN || github.token }}
+          path: hkdfguard-native-linux
+          persist-credentials: false
+      # The checkout's code is built and run only inside containers. The one that seals is given the test
+      # signer's key on its standard input, and has no network.
+      - name: Seal a release for the runner
+        id: seal
+        shell: bash
+        working-directory: hkdfguard-interop-tests
+        env:
+          HKDFGUARD_TEST_SERVICE: ${{ vars.HKDFGUARD_TEST_SERVICE }}
+          SIGNER_KEY: ${{ secrets.HKDFGUARD_TEST_SIGNER_KEY }}
+        run: |
+          if [[ -z "$HOST_KEY" || -z "$HOST_FINGERPRINT" || -z "$SIGNER_KEY" ]]; then
+            echo "::warning::No delivery key or test signer is set for this platform, so pipeline-sealed is skipped."
+            exit 0
+          fi
+          umask 077
+          base64 -d <<< "$HOST_KEY" > "$RUNNER_TEMP/host.ek"
+          base64 -d <<< "$SIGNER_KEY" > "$RUNNER_TEMP/signer.key"
+          unset SIGNER_KEY
+          python3 scripts/linux_pipeline.py seal --repos "$GITHUB_WORKSPACE" --host-key "$RUNNER_TEMP/host.ek" \
+            --host-fingerprint "$HOST_FINGERPRINT" --signer-key "$RUNNER_TEMP/signer.key" --out "$RUNNER_TEMP/sealed"
+          rm -f "$RUNNER_TEMP/signer.key"
+          echo "sealed=true" >> "$GITHUB_OUTPUT"
+      # Test values under a DEK only the runner's delivery key opens.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.seal.outputs.sealed == 'true'
+        with:
+          name: sealed-${{ inputs.platform }}
+          path: ${{ runner.temp }}/sealed
+          include-hidden-files: true # secrets/.hidden is one of the fixtures
+          if-no-files-found: error
+          retention-days: 1
+
   matrix:
-    runs-on: [self-hosted, hkdfguard-interop]
+    needs: seal
+    runs-on: [self-hosted, hkdfguard-interop, "${{ inputs.platform }}"]
     environment: hkdfguard-interop
     timeout-minutes: 60
     steps:
@@ -106,6 +193,19 @@ jobs:
           token: ${{ secrets.HKDFGUARD_PORTS_TOKEN || github.token }}
           path: hkdfguard-python
           persist-credentials: false
+      # For pipeline-plain, whose tool the runner builds in a container, or is skipped without Docker.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: runsecure/hkdfguard-native-linux
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.HKDFGUARD_PORTS_TOKEN || github.token }}
+          path: hkdfguard-native-linux
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.seal.outputs.sealed == 'true'
+        with:
+          name: sealed-${{ inputs.platform }}
+          path: sealed
 
       - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
         with:
@@ -127,6 +227,7 @@ jobs:
         shell: bash
         working-directory: hkdfguard-interop-tests
         env:
+          SEALED: ${{ needs.seal.outputs.sealed }}
           HKDFGUARD_TEST_SERVICE: ${{ vars.HKDFGUARD_TEST_SERVICE }}
           HKDFGUARD_TEST_AWS_SECRET_NAME: ${{ vars.HKDFGUARD_TEST_AWS_SECRET_NAME }}
           HKDFGUARD_TEST_AWS_SECRET_JSON: ${{ vars.HKDFGUARD_TEST_AWS_SECRET_JSON }}
@@ -135,4 +236,7 @@ jobs:
           HKDFGUARD_TEST_AZURE_SEPARATE_SECRETS: ${{ vars.HKDFGUARD_TEST_AZURE_SEPARATE_SECRETS }}
           HKDFGUARD_TEST_GOOGLE_SECRET_NAME: ${{ vars.HKDFGUARD_TEST_GOOGLE_SECRET_NAME }}
           HKDFGUARD_TEST_GOOGLE_SECRET_JSON: ${{ vars.HKDFGUARD_TEST_GOOGLE_SECRET_JSON }}
-        run: uv run --no-project python scripts/run_matrix.py --repos "$GITHUB_WORKSPACE"
+        run: |
+          arguments=(--repos "$GITHUB_WORKSPACE")
+          if [[ "$SEALED" == true ]]; then arguments+=(--sealed "$GITHUB_WORKSPACE/sealed"); fi
+          uv run --no-project python scripts/run_matrix.py "${arguments[@]}"

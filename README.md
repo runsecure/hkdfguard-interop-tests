@@ -18,10 +18,16 @@ agree on the same names, values and refusals. It also tests that every port's se
 writer names, encrypts and lays out its output exactly as the others do, so a deployment can switch
 the language its pipeline runs in without changing the application that reads the secrets.
 
+Two more producers are releases of the Linux pipeline tool, `hkdfguard-pipeline` from
+hkdfguard-native-linux, whose DEK this host's native library then imports and wraps, whether the host
+runs Linux, macOS or Windows (see [The Linux pipeline](#the-linux-pipeline)). One more consumer,
+`native`, is the native tool's own `decrypt` command.
+
 hkdfguard-ruby has no driver: it has no pipeline package to produce a release with.
 
 ```
 producer (dotnet | go | java | node | python)   consumer (dotnet | go | java | node | python)
+                                                (native reads release.json's values only)
 -------------------------------------------     -------------------------------------------------
 pipeline protector generates a 32-byte DEK
 encrypts every fixture -> release.json    ───>  builds a KeyRing over dek.wrapped, which only the
@@ -47,6 +53,7 @@ Check out the ports as siblings of this repository. The drivers build against th
 ```
 HkdfGuard/
   hkdfguard-dotnet/  hkdfguard-go/  hkdfguard-java/  hkdfguard-node/  hkdfguard-python/
+  hkdfguard-native-linux/        (for the Linux pipeline's releases)
   hkdfguard-interop-tests/
 ```
 
@@ -60,6 +67,7 @@ python scripts/run_matrix.py                 # build every driver, then both alg
 python scripts/run_matrix.py --skip-build    # reuse the last build
 python scripts/run_matrix.py --producers node --consumers java,dotnet
 python scripts/run_matrix.py --algorithms chachapoly --caches ''
+python scripts/run_matrix.py --producers pipeline-plain,pipeline-sealed   # only the Linux pipeline's releases
 python scripts/run_matrix.py --keep          # keep the releases folder to inspect
 ```
 
@@ -71,10 +79,10 @@ output after the grids:
 ```
 #### aesgcm256
 
-| producer \ consumer | dotnet | go | java | node | python |
-| --- | :---: | :---: | :---: | :---: | :---: |
-| dotnet | pass | pass | pass | pass | pass |
-| go | pass | pass | pass | pass | pass |
+| producer \ consumer | dotnet | go | java | node | python | native |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: |
+| dotnet | pass | pass | pass | pass | pass | pass |
+| go | pass | pass | pass | pass | pass | pass |
 | ...
 
 #### pipeline JSON layout
@@ -168,11 +176,65 @@ developer host. **Never trust an application's own account in production.**
 The native tool defaults to `C:\Program Files\HkdfGuard\v1\hkdfguard.exe` on Windows and `hkdfguard`
 on `PATH` elsewhere; set `HKDFGUARD_CLI` or pass `--cli` to change it.
 
+### The Linux pipeline
+
+A release pipeline runs on Linux, whatever its hosts run. `hkdfguard-pipeline` generates a DEK in an
+agent's protected memory, encrypts values under it, and exports it once. The matrix has it encrypt the
+fixtures, imports the DEK with this host's native tool, and has every consumer read the release:
+
+| Producer | The DEK reaches this host | Imported with |
+| --- | --- | --- |
+| `pipeline-plain` | In plaintext, through a pipe (`export --plain-dek-stdout`) | `hkdfguard wrap --dek-stdin` |
+| `pipeline-sealed` | In an envelope sealed to this host's ML-KEM-1024 delivery key and signed with ML-DSA-87 | `hkdfguard wrap --dek-envelope-file` |
+
+For `pipeline-sealed`, an altered copy of the envelope must be refused before it is imported, and the
+envelope itself must be refused as a replay afterwards.
+
+On Linux with `hkdfguard-pipeline` on `PATH` (or `HKDFGUARD_PIPELINE` set), the tool runs on the host.
+Anywhere else it runs in a container, so you need Docker (Linux containers), and the matrix builds its
+image from the hkdfguard-native-linux checkout. The container gets no network and no mounts: the request
+and the release go through its standard streams. A producer that can't run is skipped with a `skip …`
+line, unless you name it in `--producers`.
+
+`pipeline-sealed` needs preparing once per host, since a host accepts only signers its policy pins:
+
+```sh
+python scripts/linux_pipeline.py setup
+```
+
+This makes a test signer in a private folder of your account (`~/.config/hkdfguard-interop`, or
+`%LOCALAPPDATA%\hkdfguard-interop`), makes the test service's delivery key, and prints the policy entry
+an administrator must add. It never changes the policy itself. On Linux and Windows only an
+administrator can make the delivery key. On macOS it needs macOS 26 or later, and a policy puts the Mac
+in production mode, so list `~/.hkdfguard` in its `KeyFileRoots` as the printed policy does. On Windows
+it needs Windows 11 24H2 or Windows Server 2025.
+
+**The test signer can deliver a DEK to the test service on every host that pins it.** Pin it only for the
+test service, and never on a production host.
+
+To seal on another machine, as CI does, give it the host's delivery key and import what it makes within
+the envelopes' lifetime (at most an hour, by the default policy):
+
+```sh
+# On the host: writes the public key, and prints its fingerprint
+hkdfguard delivery-key show -sn com.hkdfguard.integration.test.221 --public-key-out host.ek
+# On Linux
+python scripts/linux_pipeline.py seal --host-key host.ek --host-fingerprint <fingerprint> \
+  --signer-key signer.key --out sealed
+# On the host
+python scripts/run_matrix.py --producers pipeline-sealed --sealed sealed
+```
+
+An envelope older than the newest one a host has accepted is refused, so import releases in the order
+they were sealed.
+
 ## What each consumer checks
 
 Every secret in [fixtures/secrets.json](fixtures/secrets.json) is checked, 71 checks per release: 32
 over the release's values, caches and `secrets/` folder, as below, then 39 over its secrets pipeline,
-as the next section describes.
+as the next section describes. The `native` consumer makes 19 checks, all on the release's values: that
+each decrypts with `hkdfguard decrypt` under the names it should and no other, and that a moved or
+altered value fails.
 
 - Each value decrypts to its fixture's plaintext under its key's configuration purpose. That
   includes an empty value, non-ASCII text and emoji, and a 3,000-byte value close to the
@@ -225,6 +287,9 @@ Each consumer then reads the producer's `pipeline` folder (39 checks):
   `--no-same-owner`, into a fresh folder. That folder must hold exactly the secrets' files, each the
   file `WriteProtectedSecretFiles` wrote byte for byte, and each reads as its value through a
   `FilePerSecretCache`.
+
+The Linux pipeline's releases have the same folder, laid out by `scripts/linux_pipeline.py` as a pipeline
+using the tool would. Their layout isn't compared with .NET's.
 
 The producer checks the writer itself before writing anything. Each file name is the one the
 fixtures give. The constructor refuses each `refused` list: no names; two names whose file names
@@ -420,11 +485,15 @@ hkdfguard-dotnet afterwards. The driver's lockfile is the only one to keep.
 
 [.github/workflows/interop.yml](.github/workflows/interop.yml) checks out every port side by side at
 one ref (default `develop`) and runs the matrix. Key files only open on the host that wrapped them,
-so the whole matrix runs in one job. That job needs a self-hosted runner labelled `hkdfguard-interop`
-with the native package installed and the test service provisioned. The workflow is manual-dispatch
-only until such a runner exists.
+so the whole matrix runs in one job, on the platform the run's `platform` input names. That job needs a
+self-hosted runner on that platform, labelled `hkdfguard-interop`, with the native package installed and
+the test service provisioned. The workflow is manual-dispatch only until such runners exist.
 
-The job builds and runs five other repositories' code, at a ref the caller chooses, on a host that
+Before it, a job on a hosted Linux runner seals the [Linux pipeline's](#the-linux-pipeline) releases to
+that runner, so a macOS or Windows runner needs no Docker for them. `pipeline-plain` still does, and is
+skipped without it.
+
+The job builds and runs six other repositories' code, at a ref the caller chooses, on a host that
 holds a KEK. Set it up so that code is never trusted more than it has to be:
 
 - **Register the runner with `--ephemeral`**, so each job gets a fresh runner and nothing a build
@@ -434,9 +503,16 @@ holds a KEK. Set it up so that code is never trusted more than it has to be:
   required-reviewers rule. The job runs inside it, so every dispatch waits for a reviewer, and the
   secrets below exist only for that job.
 - **If the port repositories are private**, add `HKDFGUARD_PORTS_TOKEN` to that environment: a
-  fine-grained token with read-only *Contents* on the five port repositories and nothing else. The
+  fine-grained token with read-only *Contents* on the five port repositories and hkdfguard-native-linux and nothing else. The
   workflow hands it to the checkout steps only and no checkout keeps it in `.git/config`, so the
   ports' build scripts never see it. Public ports need no token.
+- **To test sealed delivery**, run `linux_pipeline.py setup` for one runner, pin that one signer on every
+  runner, and add to the environment: the secret `HKDFGUARD_TEST_SIGNER_KEY`, the base64 of its
+  `signer.key`; and for each platform the variables `HKDFGUARD_DELIVERY_KEY_<PLATFORM>`, the base64 of
+  what `hkdfguard delivery-key show --public-key-out` writes there, and
+  `HKDFGUARD_DELIVERY_FINGERPRINT_<PLATFORM>`, for `LINUX`, `MACOS` or `WINDOWS`. Without them the
+  producer is skipped with a warning. Approve the matrix job within an hour of the seal job, or the
+  envelopes expire.
 - **Optionally set the `HKDFGUARD_TEST_SERVICE` variable** if the runner's test KEK is not
   `com.hkdfguard.integration.test.221`.
 - **To run the remote caches**, set their `HKDFGUARD_TEST_*` settings (see
